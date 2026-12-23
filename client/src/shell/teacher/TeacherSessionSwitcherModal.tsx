@@ -1,21 +1,28 @@
 import { useRef, useEffect, useState } from 'react';
-import { IconRefresh } from './icons';
+import type { TeacherSessionListItem } from './types';
+import { IconRefresh, IconLayers } from './icons';
 
 interface Props {
   isOpen: boolean;
+  token: string;
   currentSessionId: string;
   onClose: () => void;
   onSwitchSession: (newSessionId: string) => void;
+  onOpenNewProblemRoom: () => void;
 }
 
 export function TeacherSessionSwitcherModal({
   isOpen,
+  token,
   currentSessionId,
   onClose,
   onSwitchSession,
+  onOpenNewProblemRoom,
 }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [inputVal, setInputVal] = useState(currentSessionId);
+  const [sessions, setSessions] = useState<TeacherSessionListItem[]>([]);
+  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     setInputVal(currentSessionId);
@@ -26,25 +33,38 @@ export function TeacherSessionSwitcherModal({
     if (!dialog) return;
 
     if (isOpen) {
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-    } else {
-      if (dialog.open) {
-        dialog.close();
-      }
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !token) return;
+    let cancelled = false;
+    setLoading(true);
+    fetch('/api/teacher/sessions', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : { sessions: [] }))
+      .then((json) => {
+        if (!cancelled) setSessions(json.sessions || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSessions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, token]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputVal.trim()) return;
     onSwitchSession(inputVal.trim().toUpperCase());
-    onClose();
-  };
-
-  const handleSelectPreset = (code: string) => {
-    onSwitchSession(code);
     onClose();
   };
 
@@ -62,12 +82,12 @@ export function TeacherSessionSwitcherModal({
         onClose();
       }}
       aria-labelledby="switch-session-title"
-      style={{ maxWidth: '460px' }}
+      style={{ maxWidth: '540px' }}
     >
       <div className="tc-modal-header">
         <h3 id="switch-session-title" className="tc-modal-title">
           <IconRefresh size={18} color="var(--tc-cyan)" />
-          <span>Switch Classroom Session</span>
+          <span>Classroom Sessions</span>
         </h3>
         <button
           type="button"
@@ -79,67 +99,95 @@ export function TeacherSessionSwitcherModal({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <form
+        onSubmit={handleSubmit}
+        style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
+      >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-            Active Session Join Code / UUID
-          </label>
-          <input
-            type="text"
-            style={{
-              padding: '10px 14px',
-              fontSize: '15px',
-              fontFamily: 'var(--tc-font-mono)',
-              textAlign: 'center',
-              letterSpacing: '2px',
-              background: 'var(--tc-glass-surface-inset)',
-              border: '1px solid var(--tc-border)',
-              borderRadius: '8px',
-              color: '#fff',
-              outline: 'none',
-            }}
-            value={inputVal}
-            onChange={(e) => setInputVal(e.target.value.toUpperCase())}
-            placeholder="DEMO01"
-            autoFocus
-          />
-        </div>
-
-        {/* Presets */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-            Simulation Presets & Fast Rooms
+          <label className="tc-section-micro-label" htmlFor="tc-session-code-input">
+            Connect by Join Code / Session ID
           </label>
           <div style={{ display: 'flex', gap: '8px' }}>
-            {['DEMO01', 'DEMO02'].map((code) => {
-              const isActive = currentSessionId === code;
-              return (
-                <button
-                  key={code}
-                  type="button"
-                  className={`tc-filter-pill ${isActive ? 'tc-filter-pill--active' : ''}`}
-                  style={{
-                    flex: 1,
-                    padding: '8px 12px',
-                    fontFamily: 'var(--tc-font-mono)',
-                    fontSize: '12px',
-                    justifyContent: 'center',
-                  }}
-                  onClick={() => handleSelectPreset(code)}
-                >
-                  {code} {isActive && '● Active'}
-                </button>
-              );
-            })}
+            <input
+              id="tc-session-code-input"
+              type="text"
+              className="tc-room-code-input"
+              value={inputVal}
+              onChange={(e) => setInputVal(e.target.value.toUpperCase())}
+              placeholder="DEMO01"
+              autoFocus
+            />
+            <button type="submit" className="tc-btn tc-btn--primary" style={{ flexShrink: 0 }}>
+              Connect
+            </button>
           </div>
         </div>
 
-        <div className="tc-modal-actions">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <label className="tc-section-micro-label">Your Rooms</label>
+            <button
+              type="button"
+              className="tc-btn-subtle"
+              style={{ fontSize: '11px', padding: '2px 8px' }}
+              onClick={() => {
+                onClose();
+                onOpenNewProblemRoom();
+              }}
+            >
+              <IconLayers size={11} />
+              <span>+ New Problem Room</span>
+            </button>
+          </div>
+
+          <div className="tc-modal-scroll-list" style={{ maxHeight: '260px' }}>
+            {loading ? (
+              <div className="tc-problem-loading">Loading sessions…</div>
+            ) : sessions.length === 0 ? (
+              <div className="tc-problem-loading">No sessions found yet.</div>
+            ) : (
+              sessions.map((s) => {
+                const isCurrent =
+                  s.joinCode.toUpperCase() === currentSessionId.toUpperCase() ||
+                  s.id === currentSessionId;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`tc-session-list-row ${
+                      isCurrent ? 'tc-session-list-row--active' : ''
+                    }`}
+                    onClick={() => {
+                      onSwitchSession(s.joinCode);
+                      onClose();
+                    }}
+                  >
+                    <div style={{ minWidth: 0, textAlign: 'left' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <code className="tc-session-row-code">{s.joinCode}</code>
+                        <span className={`tc-chip tc-chip--${s.department}`}>
+                          {s.department.toUpperCase()}
+                        </span>
+                        <span className="tc-session-row-status">{s.status.toUpperCase()}</span>
+                      </div>
+                      <div className="tc-session-row-title">{s.problemTitle}</div>
+                      <div className="tc-session-row-meta">
+                        {s.className} · {s.teamCount} team{s.teamCount === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <span className="tc-session-row-action">
+                      {isCurrent ? 'Active' : 'Open →'}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="tc-modal-actions" style={{ marginTop: '4px' }}>
           <button type="button" className="tc-btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="tc-btn tc-btn--primary">
-            Connect to Session
+            Close
           </button>
         </div>
       </form>

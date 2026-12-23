@@ -186,6 +186,31 @@ export const ChatPanel: React.FC = () => {
       });
     });
 
+    // 6b. Listen for Teacher reassigning a new mission/problem live
+    const removeOnProblemChanged = room.onMessage('problemChanged', (msg: any) => {
+      window.dispatchEvent(
+        new CustomEvent('simoffice:problemChanged', {
+          detail: {
+            key: msg?.problemKey,
+            title: msg?.title,
+            department: msg?.department,
+            targetFile: msg?.targetFile,
+            briefing: msg?.briefing,
+            goal: msg?.goal,
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent('simoffice:teacherHint', {
+          detail: {
+            message: `New Mission Assigned: ${msg?.title || 'Updated Problem'} — open your workstation to start (${msg?.targetFile || 'workspace'}).`,
+            sender: 'HQ',
+            timestamp: msg?.timestamp || Date.now(),
+          },
+        }),
+      );
+    });
+
     // 7. Listen for sessionEnded
     const removeOnSessionEnded = room.onMessage('sessionEnded', (msg: any) => {
       if (msg && msg.debriefUrl) {
@@ -199,6 +224,7 @@ export const ChatPanel: React.FC = () => {
       if (typeof removeOnHint === 'function') removeOnHint();
       if (typeof removeOnAnnouncement === 'function') removeOnAnnouncement();
       if (typeof removeOnVerification === 'function') removeOnVerification();
+      if (typeof removeOnProblemChanged === 'function') removeOnProblemChanged();
       if (typeof removeOnSessionEnded === 'function') removeOnSessionEnded();
     };
   }, [room]); // only depend on room

@@ -45,7 +45,6 @@ export class RosterEntriesController {
     @Body() body: UpdateCharacterDto,
     @Req() req,
   ) {
-    console.log(`[RosterEntriesController] updateCharacter called with body:`, body);
     return this.rosterEntriesService.updateCharacter(
       rosterEntryId,
       req.user.id, // token sub — must match path param (enforced in service)

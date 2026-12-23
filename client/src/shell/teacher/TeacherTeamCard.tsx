@@ -1,5 +1,10 @@
-import { useState } from 'react';
-import type { DashboardTeam } from './types';
+import { useState, useRef, useEffect } from 'react';
+import {
+  formatDepartmentLabel,
+  formatSolveDuration,
+  type DashboardTeam,
+  type ProblemSummary,
+} from './types';
 import {
   IconCheck,
   IconTerminal,
@@ -11,42 +16,89 @@ import {
 
 interface Props {
   team: DashboardTeam;
-  onSendHint: (teamId: string) => void;
+  problem?: ProblemSummary;
+  startedAt?: string | null;
+  onSendHint: (teamId: string, contextLabel?: string) => void;
   isSimulatedDemo?: boolean;
 }
 
-export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: Props) {
+export function TeacherTeamCard({
+  team,
+  problem,
+  startedAt,
+  onSendHint,
+  isSimulatedDemo = false,
+}: Props) {
   const [showRosterModal, setShowRosterModal] = useState(false);
   const [showLogOutput, setShowLogOutput] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (showRosterModal) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [showRosterModal]);
 
   const isResolved = team.outcomeState === 'resolved';
   const deptCode = (team.departmentCode || team.teamId || 'team').toLowerCase();
-
-  const deptLabels: Record<string, string> = {
-    frontend: 'Frontend Studio',
-    backend: 'Backend Engine Room',
-    devops: 'DevOps Control Room',
-    qa: 'QA Testing Lab',
-  };
-  const deptDisplayName = deptLabels[deptCode] || `${deptCode.toUpperCase()} Team`;
+  const deptDisplayName = formatDepartmentLabel(deptCode);
   const deptAbbr = deptCode.slice(0, 2).toUpperCase();
 
-  const roster = team.roster || [];
-  const connectedStudents = roster.filter((r) => r.connected);
-  const seatedStudents = roster.filter((r) => r.seated);
+  // Prioritize connected & seated students first in both pod view and roster modal
+  const sortedRoster = [...(team.roster || [])].sort((a, b) => {
+    const scoreA = a.connected ? (a.seated ? 2 : 1) : 0;
+    const scoreB = b.connected ? (b.seated ? 2 : 1) : 0;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return (a.displayName || '').localeCompare(b.displayName || '');
+  });
 
-  // Stepper milestones
-  const hasClue1 = team.diagnosticChecksPassed >= 1 || isSimulatedDemo;
-  const hasPassedFix = team.fullFixChecksPassed >= 1 || isResolved;
+  const connectedStudents = sortedRoster.filter((r) => r.connected);
+  const seatedStudents = sortedRoster.filter((r) => r.seated);
 
-  // 4 Tactical Desks Mapping
-  // If simulated demo is active, use realistic 4-student preview; otherwise, map live students intelligently
+  // Honest check counts derived strictly from real DB telemetry
+  const diagTotal = isSimulatedDemo ? 1 : Math.max(1, team.diagnosticChecksTotal ?? 1);
+  const fullTotal = isSimulatedDemo ? 1 : Math.max(1, team.fullFixChecksTotal ?? 1);
+  const diagPassed = isSimulatedDemo ? 1 : Math.min(diagTotal, team.diagnosticChecksPassed || 0);
+  const fullPassed = isSimulatedDemo ? 1 : Math.min(fullTotal, team.fullFixChecksPassed || 0);
+  const totalChecks = diagTotal + fullTotal;
+  const passedChecks = diagPassed + fullPassed;
+  const pct = totalChecks > 0 ? Math.round((passedChecks / totalChecks) * 100) : 0;
+
+  const hasDiagPass = diagPassed >= 1;
+  const hasFullPass = fullPassed >= fullTotal;
+
+  const teamProblem = team.problem || problem;
+  const targetFile = teamProblem?.targetFile || 'src/index.js';
+  const serviceLabel = teamProblem?.serviceLabel || 'sandbox-service';
+  const diagMeta = teamProblem?.checks.find((c) => c.checkType === 'diagnostic');
+  const fullMeta = teamProblem?.checks.find((c) => c.checkType === 'full_fix');
+
+  const nameCounts = new Map<string, number>();
+  for (const r of sortedRoster) {
+    const key = (r.displayName || '').trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+  }
+  const formatRosterName = (displayName: string, id: string) => {
+    const key = (displayName || '').trim().toLowerCase();
+    return (nameCounts.get(key) || 0) > 1
+      ? `${displayName} #${id.slice(0, 4)}`
+      : displayName;
+  };
+
+  const solveDuration = isResolved
+    ? formatSolveDuration(startedAt, team.firstPassAt)
+    : null;
+
   const simulatedStudents = [
     {
       deskId: 'Desk 01',
       name: 'Maya Lin',
       initials: 'ML',
-      status: 'Seated at Workstation · Editing src/index.js',
+      status: `Editing ${targetFile}`,
       active: true,
       seated: true,
       color: 'var(--tc-mint)',
@@ -55,7 +107,7 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       deskId: 'Desk 02',
       name: 'Alex Rivera',
       initials: 'AR',
-      status: 'Seated at Workstation · Ran check_logic (Passed)',
+      status: `Ran ${diagMeta?.checkKey || 'diagnostic'} (Pass)`,
       active: true,
       seated: true,
       color: 'var(--tc-cyan)',
@@ -64,7 +116,7 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       deskId: 'Desk 03',
       name: 'Chen Wei',
       initials: 'CW',
-      status: 'Seated at Workstation · Inspecting error traces',
+      status: 'Inspecting assertion output',
       active: true,
       seated: true,
       color: 'var(--tc-amber)',
@@ -73,25 +125,28 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       deskId: 'Desk 04',
       name: 'Sarah Connor',
       initials: 'SC',
-      status: 'Seated at Workstation · Verifying non-negative stock',
+      status: 'Ready to verify fix',
       active: true,
       seated: true,
       color: 'var(--tc-purple)',
     },
   ];
 
-  // Resolve 4 desk pods for live students
+  // Track already assigned students so the same student never appears in two desks
+  const usedIds = new Set<string>();
   const deskSlots = [1, 2, 3, 4].map((slotNum) => {
     const deskLabel = `Desk 0${slotNum}`;
-
     if (isSimulatedDemo) {
       return simulatedStudents[slotNum - 1];
     }
 
-    // Find student specifically seated at this desk, or assign by connected/roster index
+    const byDesk = sortedRoster.find(
+      (r) =>
+        !usedIds.has(r.rosterEntryId) &&
+        (r.deskId === `desk-${slotNum}` || r.deskId === `desk-0${slotNum}`),
+    );
     const studentAtDesk =
-      roster.find((r) => r.deskId === `desk-${slotNum}` || r.deskId === `desk-0${slotNum}`) ||
-      roster[slotNum - 1];
+      byDesk || sortedRoster.find((r) => !usedIds.has(r.rosterEntryId));
 
     if (!studentAtDesk) {
       return {
@@ -105,25 +160,27 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       };
     }
 
+    usedIds.add(studentAtDesk.rosterEntryId);
     const initials = studentAtDesk.displayName
       ? studentAtDesk.displayName
-          .split(' ')
+          .split(/\s+/)
+          .filter(Boolean)
           .map((n) => n[0])
           .join('')
           .toUpperCase()
           .slice(0, 2)
       : 'ST';
 
-    let statusText = 'Ready for check-in';
+    let statusText = 'Enrolled · Offline';
     if (studentAtDesk.connected) {
       statusText = studentAtDesk.seated
-        ? 'Seated at Workstation · Active in Lab'
-        : 'Online in Sector · Roaming / Standby';
+        ? 'Seated · Editing workstation'
+        : 'Online · Roaming in sector';
     }
 
     return {
       deskId: deskLabel,
-      name: studentAtDesk.displayName,
+      name: formatRosterName(studentAtDesk.displayName, studentAtDesk.rosterEntryId),
       initials,
       status: statusText,
       active: studentAtDesk.connected,
@@ -144,37 +201,25 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       {/* 1. Sector Card Header */}
       <div className="tc-team-card-header">
         <div className="tc-team-identity">
-          <div className="tc-team-avatar">
-            {deptAbbr}
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="tc-team-avatar">{deptAbbr}</div>
+          <div style={{ minWidth: 0 }}>
+            <div className="tc-team-title-row">
               <h3 className="tc-team-title">{deptDisplayName}</h3>
-              <span className="tc-team-target-tag">Target: src/index.js</span>
+              <span className="tc-team-target-tag">{targetFile}</span>
             </div>
             <span className="tc-team-subtitle">
-              Node #{team.teamId.slice(0, 8)} · Port 8080 · cart-service
+              Team #{team.teamId.slice(0, 8)} · {serviceLabel}
             </span>
           </div>
         </div>
 
-        {/* Status Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          {isResolved && (
-            <span
-              className="tc-status-badge"
-              style={{
-                color: 'var(--tc-mint)',
-                border: '1px solid var(--tc-mint-border)',
-                background: 'var(--tc-mint-tint)',
-                boxShadow: 'var(--tc-mint-glow)',
-              }}
-            >
-              <IconZap size={12} />
-              <span>SOLVED IN 04m 12s</span>
+        <div className="tc-team-badges">
+          {isResolved && solveDuration && (
+            <span className="tc-status-badge tc-status-badge--resolved">
+              <IconZap size={11} />
+              <span>{solveDuration}</span>
             </span>
           )}
-
           <span
             className={`tc-status-badge ${
               isResolved ? 'tc-status-badge--resolved' : 'tc-status-badge--progress'
@@ -182,12 +227,17 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
           >
             {isResolved ? (
               <>
-                <IconCheck size={12} strokeWidth={2.5} />
+                <IconCheck size={11} strokeWidth={2.5} />
                 <span>RESOLVED</span>
               </>
             ) : (
               <>
-                <span className="tc-pulse-beacon" style={{ background: 'var(--tc-amber)', boxShadow: '0 0 8px var(--tc-amber)' }} />
+                <span
+                  className="tc-pulse-beacon"
+                  style={{
+                    background: 'var(--tc-amber)',
+                  }}
+                />
                 <span>IN PROGRESS</span>
               </>
             )}
@@ -198,47 +248,47 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       {/* 2. Diagnostic & Verification Checks */}
       <div className="tc-test-section">
         <div className="tc-test-section-header">
-          <span className="tc-test-section-title">Diagnostic & Verification Test Telemetry</span>
-          <span style={{ fontSize: '11.5px', fontFamily: 'var(--tc-font-mono)', color: 'var(--tc-text-secondary)' }}>
-            {isResolved
-              ? '2 of 2 Passing (100%)'
-              : hasClue1
-              ? '1 of 2 Passing (50%)'
-              : '0 of 2 Passing (0%)'}
+          <span className="tc-test-section-title">Verification Telemetry</span>
+          <span className="tc-test-ratio">
+            {passedChecks} of {totalChecks} Passing ({pct}%)
           </span>
         </div>
 
         <div className="tc-test-rows">
           <div className="tc-test-row">
             <div className="tc-test-row-left">
-              <span className="tc-test-code">check_logic</span>
-              <span className="tc-test-desc">Diagnostic Check · Isolated decrement boundary defect</span>
+              <span className="tc-test-code">{diagMeta?.checkKey || 'diagnostic'}</span>
+              <span className="tc-test-desc">
+                {diagMeta?.description || 'Diagnostic boundary check'}
+              </span>
             </div>
-            <span className={`tc-test-badge ${hasClue1 ? 'tc-test-badge--pass' : 'tc-test-badge--pending'}`}>
-              {hasClue1 ? (
+            <span className={`tc-test-badge ${hasDiagPass ? 'tc-test-badge--pass' : 'tc-test-badge--pending'}`}>
+              {hasDiagPass ? (
                 <>
                   <IconCheck size={11} strokeWidth={2.5} />
-                  <span>PASS (14ms)</span>
+                  <span>PASS</span>
                 </>
               ) : (
-                <span>NOT RUN</span>
+                <span>PENDING</span>
               )}
             </span>
           </div>
 
           <div className="tc-test-row">
             <div className="tc-test-row-left">
-              <span className="tc-test-code">check_full</span>
-              <span className="tc-test-desc">Verification Check · Enforces non-negative stock allocation</span>
+              <span className="tc-test-code">{fullMeta?.checkKey || 'full_fix'}</span>
+              <span className="tc-test-desc">
+                {fullMeta?.description || 'Full regression verification check'}
+              </span>
             </div>
-            <span className={`tc-test-badge ${hasPassedFix ? 'tc-test-badge--pass' : 'tc-test-badge--pending'}`}>
-              {hasPassedFix ? (
+            <span className={`tc-test-badge ${hasFullPass ? 'tc-test-badge--pass' : 'tc-test-badge--pending'}`}>
+              {hasFullPass ? (
                 <>
                   <IconCheck size={11} strokeWidth={2.5} />
-                  <span>PASS (32ms)</span>
+                  <span>PASS</span>
                 </>
               ) : (
-                <span>PENDING RECHECK</span>
+                <span>PENDING</span>
               )}
             </span>
           </div>
@@ -249,17 +299,21 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
       <div className="tc-roster-section">
         <div className="tc-roster-header">
           <span className="tc-roster-title">
-            4-Desk Tactical Pod ({isSimulatedDemo ? '4/4 Seated' : `${connectedStudents.length} Online · ${seatedStudents.length} Seated`})
+            4-Desk Pod (
+            {isSimulatedDemo
+              ? '4/4 Seated'
+              : `${connectedStudents.length} Online · ${seatedStudents.length} Seated`}
+            )
           </span>
-          <span style={{ fontSize: '11px', fontFamily: 'var(--tc-font-mono)', color: 'var(--tc-cyan)' }}>
-            Room Code: {team.teamId.slice(0, 8).toUpperCase()}
+          <span className="tc-team-id-label">
+            Team ID: {team.teamId.slice(0, 8).toUpperCase()}
           </span>
         </div>
 
         <div className="tc-student-list">
           {deskSlots.map((slot, idx) => (
             <div
-              key={slot.deskId || idx}
+              key={`${team.teamId}-${slot.deskId}-${idx}`}
               className={`tc-student-item ${slot.active ? 'tc-student-item--active' : ''}`}
             >
               <div
@@ -279,9 +333,9 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
                 <button
                   type="button"
                   className="tc-btn-subtle"
-                  style={{ padding: '3px 6px', fontSize: '10.5px' }}
-                  onClick={() => onSendHint(team.teamId)}
-                  title={`Send direct clue to ${slot.name}`}
+                  style={{ padding: '3px 7px', fontSize: '10.5px', flexShrink: 0 }}
+                  onClick={() => onSendHint(team.teamId, `${slot.name} (${slot.deskId})`)}
+                  title={`Send clue to ${deptDisplayName} (requested from ${slot.name} at ${slot.deskId})`}
                 >
                   <IconLightbulb size={11} color="var(--tc-amber)" />
                   <span>Clue</span>
@@ -292,29 +346,13 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
         </div>
       </div>
 
-      {/* 4. Live Terminal Telemetry Drawer */}
+      {/* 4. Telemetry Summary Drawer */}
       {showLogOutput && (
-        <div style={{ borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--tc-border)' }}>
-          <div
-            style={{
-              padding: '8px 14px',
-              background: 'rgba(6, 10, 20, 0.95)',
-              borderBottom: '1px solid var(--tc-border-subtle)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div style={{ display: 'flex', gap: '5px' }}>
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#ef4444' }} />
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#f59e0b' }} />
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#10b981' }} />
-              </div>
-              <span style={{ fontSize: '11px', fontFamily: 'var(--tc-font-mono)', color: 'var(--tc-cyan)' }}>
-                LIVE CONTAINER HARNESS · cart-service :8080 · Node #{team.teamId.slice(0, 8)}
-              </span>
-            </div>
+        <div className="tc-terminal-drawer">
+          <div className="tc-terminal-header">
+            <span className="tc-terminal-title">
+              VERIFICATION HARNESS · {serviceLabel} · Team #{team.teamId.slice(0, 8)}
+            </span>
             <button
               type="button"
               className="tc-btn-subtle"
@@ -323,27 +361,27 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
               Close
             </button>
           </div>
-          <pre className="tc-code-diff" style={{ maxHeight: '160px' }}>
+          <pre className="tc-code-diff" style={{ maxHeight: '160px', borderRadius: 0, border: 'none' }}>
             <code>
-              <span style={{ color: 'var(--tc-text-muted)' }}>[HARNESS] Attached to cart-service container runtime sandbox.</span>
+              <span style={{ color: '#94a3b8' }}>
+                {`[HARNESS] Target file: ${targetFile} (${serviceLabel})`}
+              </span>
               {'\n'}
-              <span style={{ color: 'var(--tc-text-secondary)' }}>[EXEC] Executing diagnostic test: test/check_logic.js...</span>
+              <span style={{ color: hasDiagPass ? '#86efac' : '#fde68a' }}>
+                {hasDiagPass
+                  ? `✔ ${diagMeta?.checkKey || 'diagnostic'}: PASS (${diagPassed}/${diagTotal})`
+                  : `⏳ ${diagMeta?.checkKey || 'diagnostic'}: PENDING (${diagPassed}/${diagTotal})`}
+              </span>
               {'\n'}
-              {hasClue1 ? (
-                <span style={{ color: 'var(--tc-mint)' }}>✔ check_logic.js: PASS (14ms) [Decrement Logic Verified: Isolated decrement defect resolved]</span>
-              ) : (
-                <span style={{ color: 'var(--tc-amber)' }}>⏳ check_logic.js: RUNNING... [Awaiting student test run]</span>
-              )}
+              <span style={{ color: hasFullPass ? '#86efac' : '#fda4af' }}>
+                {hasFullPass
+                  ? `✔ ${fullMeta?.checkKey || 'full_fix'}: PASS (${fullPassed}/${fullTotal})`
+                  : `✖ ${fullMeta?.checkKey || 'full_fix'}: PENDING (${fullPassed}/${fullTotal})`}
+              </span>
               {'\n'}
-              <span style={{ color: 'var(--tc-text-secondary)' }}>[EXEC] Executing verification test: test/check_full.js...</span>
-              {'\n'}
-              {hasPassedFix ? (
-                <span style={{ color: 'var(--tc-mint)' }}>✔ check_full.js: PASS (32ms) [Inventory Constraints Enforced: Concurrent checkout integrity guaranteed]</span>
-              ) : (
-                <span style={{ color: 'var(--tc-rose)' }}>✖ check_full.js: FAIL [AssertionError: Stock dropped below zero on concurrent checkouts]</span>
-              )}
-              {'\n'}
-              <span style={{ color: 'var(--tc-cyan)' }}>[TELEMETRY] Test suite completed with status: {isResolved ? 'ALL_CHECKS_PASSED' : 'DIAGNOSTIC_MILESTONE_REACHED'}</span>
+              <span style={{ color: '#93c5fd' }}>
+                {`[OUTCOME] ${team.outcomeState.toUpperCase()}${solveDuration ? ` in ${solveDuration}` : ''}`}
+              </span>
             </code>
           </pre>
         </div>
@@ -368,78 +406,85 @@ export function TeacherTeamCard({ team, onSendHint, isSimulatedDemo = false }: P
             onClick={() => setShowLogOutput(!showLogOutput)}
           >
             <IconTerminal size={13} />
-            <span>{showLogOutput ? 'Hide Terminal' : 'Terminal Telemetry'}</span>
+            <span>{showLogOutput ? 'Hide Telemetry' : 'Telemetry'}</span>
           </button>
         </div>
 
-        {roster.length > 0 && (
+        {sortedRoster.length > 0 && (
           <button
             type="button"
             className="tc-btn-subtle"
             onClick={() => setShowRosterModal(true)}
           >
             <IconUsers size={12} />
-            <span>View All Roster ({roster.length})</span>
+            <span>View Roster ({sortedRoster.length})</span>
             <IconChevronRight size={12} />
           </button>
         )}
       </div>
 
-      {/* Quick Team Roster Dialog */}
+      {/* Viewport-centered Roster Modal (native top-layer dialog) */}
       {showRosterModal && (
         <dialog
+          ref={dialogRef}
           className="tc-modal"
-          open
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowRosterModal(false);
+            if (e.target === dialogRef.current) setShowRosterModal(false);
           }}
-          style={{ maxWidth: '460px' }}
+          onCancel={(e) => {
+            e.preventDefault();
+            setShowRosterModal(false);
+          }}
+          style={{ maxWidth: '480px' }}
+          aria-labelledby={`roster-modal-${team.teamId}`}
         >
           <div className="tc-modal-header">
-            <h3 className="tc-modal-title">
+            <h3 id={`roster-modal-${team.teamId}`} className="tc-modal-title">
               <IconUsers size={16} color="var(--tc-cyan)" />
-              <span>{deptDisplayName} Enrolled Agents ({roster.length})</span>
+              <span>
+                {deptDisplayName} Enrolled ({sortedRoster.length})
+              </span>
             </h3>
             <button
               type="button"
               className="tc-modal-close-btn"
               onClick={() => setShowRosterModal(false)}
+              aria-label="Close roster dialog"
             >
               ✕
             </button>
           </div>
-          <div style={{ maxHeight: '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {roster.map((s) => (
+          <div className="tc-modal-scroll-list">
+            {sortedRoster.map((s) => (
               <div
-                key={s.rosterEntryId}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 14px',
-                  background: 'var(--tc-glass-surface-inset)',
-                  border: '1px solid var(--tc-border-subtle)',
-                  borderRadius: '8px',
-                  fontSize: '12.5px',
-                }}
+                key={`${team.teamId}-${s.rosterEntryId}`}
+                className="tc-modal-list-row"
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
                   <span
                     className="tc-pulse-beacon"
                     style={{
-                      background: s.connected ? 'var(--tc-mint)' : '#64748b',
-                      boxShadow: s.connected ? 'var(--tc-mint-glow)' : 'none',
+                      background: s.connected ? '#10b981' : '#94a3b8',
+                      boxShadow: 'none',
+                      animation: s.connected ? undefined : 'none',
+                      flexShrink: 0,
                     }}
                   />
-                  <div>
-                    <span style={{ color: '#fff', fontWeight: 700 }}>{s.displayName}</span>
-                    <span style={{ display: 'block', fontSize: '11px', color: 'var(--tc-text-muted)' }}>
-                      {s.connected ? (s.seated ? 'Seated at Workstation' : 'Roaming / Standby in Lab') : 'Offline'}
+                  <div style={{ minWidth: 0 }}>
+                    <span className="tc-modal-row-name">
+                      {formatRosterName(s.displayName, s.rosterEntryId)}
+                    </span>
+                    <span className="tc-modal-row-sub">
+                      {s.connected
+                        ? s.seated
+                          ? 'Seated at Workstation'
+                          : 'Online in Lab'
+                        : 'Offline'}
                     </span>
                   </div>
                 </div>
-                <span style={{ color: 'var(--tc-cyan)', fontSize: '11px', fontFamily: 'var(--tc-font-mono)' }}>
-                  {s.seated ? `Seat: ${s.deskId || 'Desk'}` : 'In Sector'}
+                <span className="tc-modal-row-meta">
+                  {s.seated ? s.deskId || 'Seated' : s.connected ? 'Roaming' : 'Enrolled'}
                 </span>
               </div>
             ))}

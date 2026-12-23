@@ -15,6 +15,30 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['@babylonjs/core', '@babylonjs/loaders', '@babylonjs/materials'],
   },
+  build: {
+    chunkSizeWarningLimit: 3500,
+    modulePreload: {
+      resolveDependencies: (_filename, deps) => deps.filter((dep) => !dep.includes('babylon')),
+    },
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'babylon-core',
+              test: /node_modules[\\/]@babylonjs[\\/](core|materials)/,
+              priority: 20,
+            },
+            {
+              name: 'babylon-loaders',
+              test: /node_modules[\\/]@babylonjs[\\/]loaders/,
+              priority: 20,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 5174,

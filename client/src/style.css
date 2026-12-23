@@ -117,25 +117,78 @@ html, body {
   color: #f1f5f9;
 }
 
-/* ── HUD Controls Instructions Bar ── */
-.hud-instructions {
+/* ── HUD Floor Indicator Badge (Top-Right) ── */
+.hud-floor-badge {
   position: absolute;
-  bottom: 24px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
+  top: 16px;
+  right: 16px;
+  display: inline-flex;
   align-items: center;
-  gap: 14px;
-  padding: 8px 18px;
+  gap: 8px;
+  padding: 6px 14px;
   background: var(--hud-glass-bg);
   backdrop-filter: var(--hud-blur);
   -webkit-backdrop-filter: var(--hud-blur);
   border: 1px solid var(--hud-glass-border);
   border-radius: 9999px;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.12), var(--hud-glass-glow);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #e2e8f0;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.hud-floor-badge__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hud-accent-teal);
+  box-shadow: 0 0 8px var(--hud-accent-teal);
+}
+
+/* ── HUD Controls Instructions Bar ── */
+.hud-instructions {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 14px;
+  background: var(--hud-glass-bg);
+  backdrop-filter: var(--hud-blur);
+  -webkit-backdrop-filter: var(--hud-blur);
+  border: 1px solid var(--hud-glass-border);
+  border-radius: 9999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.1), var(--hud-glass-glow);
   user-select: none;
   pointer-events: auto;
+  white-space: nowrap;
+  max-width: calc(100vw - 140px);
+  overflow: hidden;
   transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+@media (max-width: 1080px) {
+  .hud-instructions__group--secondary,
+  .hud-instructions__divider:last-of-type {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .hud-instructions {
+    left: auto;
+    right: 12px;
+    transform: none;
+    gap: 8px;
+    padding: 5px 10px;
+  }
+  .hud-instructions__label {
+    display: none;
+  }
 }
 
 .hud-instructions__group {
@@ -414,7 +467,7 @@ html, body {
   width: 100%;
   height: 100%;
   background-color: #060b14;
-  background-image: url('/assets/login-bg.jpg');
+  background-image: url('/assets/login-bg.webp');
   background-size: cover;
   background-position: center center;
   background-repeat: no-repeat;
@@ -1440,6 +1493,87 @@ html, body {
   tab-size: 2;
 }
 
+/* Syntax-highlighted CodeEditor shell */
+.ws-code-shell {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  background: #060b14;
+}
+
+.ws-code-gutter {
+  width: 48px;
+  flex-shrink: 0;
+  padding: 16px 8px 16px 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: rgba(2, 6, 14, 0.72);
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "JetBrains Mono", monospace;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: #475569;
+  user-select: none;
+}
+
+.ws-code-gutter__line {
+  height: 1.65em;
+}
+
+.ws-code-surface {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ws-code-highlight,
+.ws-editor--overlay {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 16px 20px;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "JetBrains Mono", monospace;
+  font-size: 13.5px;
+  line-height: 1.65;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+  word-wrap: normal;
+}
+
+.ws-code-highlight {
+  pointer-events: none;
+  color: #e2e8f0;
+  background: transparent;
+}
+
+.ws-editor--overlay {
+  width: 100%;
+  height: 100%;
+  color: transparent;
+  caret-color: #38bdf8;
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+}
+
+.ws-editor--overlay::selection {
+  background: rgba(56, 189, 248, 0.28);
+}
+
+.tok-comment { color: #64748b; font-style: italic; }
+.tok-string  { color: #86efac; }
+.tok-number  { color: #fbbf24; }
+.tok-bool    { color: #f472b6; font-weight: 600; }
+.tok-keyword { color: #7dd3fc; }
+.tok-key     { color: #38bdf8; }
+
 .ws-editor:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -1682,9 +1816,9 @@ html, body {
    SCR-12: Tactical Communications Console (Comms Hub)
    ========================================================================== */
 .chat-panel {
-  position: absolute;
-  bottom: 24px;
-  left: 24px;
+  position: fixed;
+  bottom: 10px;
+  left: 14px;
   z-index: 150;
   pointer-events: auto;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -1791,9 +1925,12 @@ html, body {
 
 /* ── Expanded Comms Console Window ── */
 .chat-window {
-  width: 380px;
-  height: 480px;
-  background: rgba(10, 18, 32, 0.88);
+  position: fixed;
+  bottom: 54px;
+  left: 14px;
+  width: min(380px, calc(100vw - 28px));
+  height: min(460px, calc(100vh - 96px));
+  background: rgba(10, 18, 32, 0.90);
   backdrop-filter: var(--hud-blur);
   -webkit-backdrop-filter: var(--hud-blur);
   border: 1.5px solid rgba(56, 189, 248, 0.35);

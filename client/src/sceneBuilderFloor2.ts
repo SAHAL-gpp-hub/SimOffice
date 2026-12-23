@@ -107,12 +107,13 @@ export async function buildFloor2(
   // Architectural Anodized Charcoal / Bronze Baseboards & Mullions
   const bronzeMat = solidMat(scene, 'f2_archBronzeMat', 0.18, 0.17, 0.16, 36, new Color3(0.20, 0.18, 0.16));
 
-  // Blonde Oak Vertical Slat Paneling
+  // Blonde Oak Vertical Slat Paneling (moderate uScale to avoid distance moiré)
   const blondeOakTex = createBlondeOakSlatTexture(scene);
   blondeOakTex.wrapU = Texture.WRAP_ADDRESSMODE;
   blondeOakTex.wrapV = Texture.WRAP_ADDRESSMODE;
-  blondeOakTex.uScale = 6;
-  blondeOakTex.vScale = 2;
+  blondeOakTex.uScale = 2;
+  blondeOakTex.vScale = 1;
+  blondeOakTex.anisotropicFilteringLevel = 8;
 
   const blondeOakMat = new StandardMaterial('f2_blondeOakMat', scene);
   blondeOakMat.diffuseTexture = blondeOakTex;
@@ -296,10 +297,53 @@ export async function buildFloor2(
   mkBox(scene, 'f2_efR',   EF_T, ELEV_H, EF_T, Z1_X1, F2_Y0 + ELEV_H / 2,  ELEV_W / 2, efMat, false);
   mkBox(scene, 'f2_efTop', EF_T, EF_T, ELEV_W + EF_T * 2, Z1_X1, F2_Y0 + ELEV_H + EF_T / 2, 0, efMat, false);
 
-  const elevDoorMat = solidMat(scene, 'f2_elevDoorMat', 0.58, 0.56, 0.54, 32);
+  const elevDoorMat = solidMat(scene, 'f2_elevDoorMat', 0.52, 0.53, 0.56, 48);
   const DOOR_PANEL_W = ELEV_W / 2 - 0.015;
-  const doorsF2_L = mkBox(scene, 'f2_elevL', 0.04, ELEV_H, DOOR_PANEL_W, Z1_X1 + 0.02, F2_Y0 + ELEV_H / 2, -ELEV_W / 4, elevDoorMat, false);
-  const doorsF2_R = mkBox(scene, 'f2_elevR', 0.04, ELEV_H, DOOR_PANEL_W, Z1_X1 + 0.02, F2_Y0 + ELEV_H / 2,  ELEV_W / 4, elevDoorMat, false);
+  // Dynamic MeshBuilder.CreateBox (NOT mkBox) so Floor 2 landing doors actually slide open!
+  const doorsF2_L = MeshBuilder.CreateBox('f2_elevL', { width: 0.04, height: ELEV_H, depth: DOOR_PANEL_W }, scene);
+  doorsF2_L.position = new Vector3(Z1_X1 + 0.02, F2_Y0 + ELEV_H / 2, -ELEV_W / 4);
+  doorsF2_L.material = elevDoorMat;
+  doorsF2_L.checkCollisions = false;
+  doorsF2_L.isPickable = false;
+
+  const doorsF2_R = MeshBuilder.CreateBox('f2_elevR', { width: 0.04, height: ELEV_H, depth: DOOR_PANEL_W }, scene);
+  doorsF2_R.position = new Vector3(Z1_X1 + 0.02, F2_Y0 + ELEV_H / 2, ELEV_W / 4);
+  doorsF2_R.material = elevDoorMat;
+  doorsF2_R.checkCollisions = false;
+  doorsF2_R.isPickable = false;
+
+  // Floor 2 Elevator Digital Header Sign
+  {
+    const IND_W = 1.65;
+    const IND_H = 0.22;
+    mkBox(scene, 'f2_indBezel', 0.05, IND_H + 0.04, IND_W + 0.04, Z1_X1 - 0.02, F2_Y0 + ELEV_H + EF_T + IND_H / 2 + 0.02, 0, bronzeMat, false);
+
+    const indTex = new DynamicTexture('f2_indTex', { width: 512, height: 128 }, scene, false);
+    const ictx = indTex.getContext() as unknown as CanvasRenderingContext2D;
+    ictx.fillStyle = '#070D0C';
+    ictx.fillRect(0, 0, 512, 128);
+    ictx.strokeStyle = '#1E3A5F';
+    ictx.lineWidth = 4;
+    ictx.strokeRect(4, 4, 504, 120);
+
+    ictx.fillStyle = '#38BDF8';
+    ictx.font = 'bold 36px monospace';
+    ictx.textAlign = 'center';
+    ictx.textBaseline = 'middle';
+    ictx.fillText('FLOOR 02 · FRONTEND', 256, 64);
+    indTex.update();
+
+    const indMat = new StandardMaterial('f2_indMat', scene);
+    indMat.diffuseTexture = indTex;
+    indMat.emissiveTexture = indTex;
+    indMat.emissiveColor = new Color3(0.95, 0.95, 0.95);
+    indMat.backFaceCulling = false;
+
+    const indScreen = MeshBuilder.CreatePlane('f2_indScreen', { width: IND_W, height: IND_H }, scene);
+    indScreen.position = new Vector3(Z1_X1 - 0.046, F2_Y0 + ELEV_H + EF_T + IND_H / 2 + 0.02, 0);
+    indScreen.rotation = new Vector3(0, Math.PI / 2, 0);
+    indScreen.material = indMat;
+  }
 
   // East Wall Architectural Storage Credenzas flanking Elevator
   const ECD_W = 2.40;
@@ -324,16 +368,17 @@ export async function buildFloor2(
 
   // ── 4. ROOM 1: EXECUTIVE HOSPITALITY LOUNGES & DESIGN SHOWCASE ─────────────
 
-  // Premium Tabletop Materials for Floor 2 Lounges (Rich lighting with maxSimultaneousLights = 8)
+  // Premium Tabletop Materials for Floor 2 Lounges
   const f2TableMat = new StandardMaterial('f2_loungeTableTopMat', scene);
   f2TableMat.diffuseTexture = walnutTex;
   f2TableMat.specularColor = new Color3(0.24, 0.20, 0.16);
   f2TableMat.specularPower = 32;
-  f2TableMat.maxSimultaneousLights = 8;
   f2TableMat.emissiveColor = new Color3(0.12, 0.10, 0.08);
 
-  const f2TableBronzeMat = solidMat(scene, 'f2_tableBronzeMat', 0.35, 0.30, 0.24, 48, new Color3(0.40, 0.32, 0.22));
-  f2TableBronzeMat.maxSimultaneousLights = 8;
+  const f2TableBronzeMat = new StandardMaterial('f2_tableBronzeMat', scene);
+  f2TableBronzeMat.diffuseColor = new Color3(0.35, 0.30, 0.24);
+  f2TableBronzeMat.specularColor = new Color3(0.40, 0.32, 0.22);
+  f2TableBronzeMat.specularPower = 48;
   f2TableBronzeMat.emissiveColor = new Color3(0.10, 0.08, 0.06);
 
   function buildFloor2CoffeeTable(
@@ -686,12 +731,19 @@ export async function buildFloor2(
     const signMat = new StandardMaterial('f2_portalSignMat', scene);
     signMat.diffuseTexture  = signTex;
     signMat.emissiveTexture = signTex;
-    signMat.backFaceCulling = false;
+    signMat.backFaceCulling = true;
 
-    const signPlane = MeshBuilder.CreatePlane('f2_portalSignPlane', { width: 2.6, height: 0.65 }, scene);
-    signPlane.position = new Vector3(Z1_X0 + 0.18, F2_Y0 + PORTAL_H + 0.45, 0);
-    signPlane.rotation = new Vector3(0, Math.PI / 2, 0);
-    signPlane.material = signMat;
+    // East-facing sign (readable from Floor 2 lounge looking West into Frontend Lab)
+    const signPlaneEast = MeshBuilder.CreatePlane('f2_portalSignPlaneEast', { width: 2.6, height: 0.65 }, scene);
+    signPlaneEast.position = new Vector3(Z1_X0 + 0.18, F2_Y0 + PORTAL_H + 0.45, 0);
+    signPlaneEast.rotation = new Vector3(0, -Math.PI / 2, 0);
+    signPlaneEast.material = signMat;
+
+    // West-facing sign (readable from Frontend Lab looking East back toward lounge)
+    const signPlaneWest = MeshBuilder.CreatePlane('f2_portalSignPlaneWest', { width: 2.6, height: 0.65 }, scene);
+    signPlaneWest.position = new Vector3(Z1_X0 - 0.18, F2_Y0 + PORTAL_H + 0.45, 0);
+    signPlaneWest.rotation = new Vector3(0, Math.PI / 2, 0);
+    signPlaneWest.material = signMat;
   }
 
   // ── 7. ROOM 2: ARCHITECTURAL ENVELOPE (West Wing, x ∈ [-14, 6]) ───────────────
@@ -924,7 +976,9 @@ export async function buildFloor2(
 
   // Wall-Mounted Device Testing Rack
   mkBox(scene, 'f2_devRack_back', 0.12, 2.8, 6.0, -13.6, F2_Y0 + 1.8, 5.0, bronzeMat, true);
-  const phoneMat = solidMat(scene, 'f2_phoneScreen', 0.1, 0.6, 0.9, 120);
+  const phoneMat = new StandardMaterial('f2_phoneScreen', scene);
+  phoneMat.diffuseColor = new Color3(0.1, 0.6, 0.9);
+  phoneMat.specularPower = 120;
   phoneMat.emissiveColor = new Color3(0.05, 0.4, 0.7);
 
   for (let i = 0; i < 4; i++) {
@@ -935,7 +989,9 @@ export async function buildFloor2(
 
   // 1x 49" Curved Ultrawide Display
   mkBox(scene, 'f2_ultrawide_bezel', 0.04, 0.55, 1.6, -13.52, F2_Y0 + 1.2, 5.0, bronzeMat, false);
-  const ultrawideScreenMat = solidMat(scene, 'f2_ultrawideScreen', 0.12, 0.15, 0.22, 60);
+  const ultrawideScreenMat = new StandardMaterial('f2_ultrawideScreen', scene);
+  ultrawideScreenMat.diffuseColor = new Color3(0.12, 0.15, 0.22);
+  ultrawideScreenMat.specularPower = 60;
   ultrawideScreenMat.emissiveColor = new Color3(0.1, 0.25, 0.4);
   mkBox(scene, 'f2_ultrawide_screen', 0.005, 0.51, 1.54, -13.49, F2_Y0 + 1.2, 5.0, ultrawideScreenMat, false);
 

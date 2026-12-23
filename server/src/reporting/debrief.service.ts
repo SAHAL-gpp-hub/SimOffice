@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { DbService } from '../db/db.service';
 import { sql } from 'kysely';
+import { findProblemByIssueRef } from '../sandbox/problem-catalog';
 
 @Injectable()
 export class DebriefService {
@@ -123,7 +124,8 @@ export class DebriefService {
         .where('sessions.id', '=', sessionId)
         .executeTakeFirst();
       if (variantInfo) {
-        fixContent = `Issue: ${variantInfo.issue_repo_ref}`;
+        const prob = findProblemByIssueRef(variantInfo.issue_repo_ref);
+        fixContent = `${prob.title} (${prob.targetFile})\n\n${prob.solutionDiff.join('\n')}`;
       }
     }
 

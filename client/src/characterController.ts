@@ -12,6 +12,7 @@ const GRAVITY = -9.81 * 2; // Increased gravity for snappier feel
 const JUMP_VELOCITY = 8.0; // Tuned for ~1.1s airtime
 const COYOTE_TIME = 0.15; // 150ms
 const JUMP_BUFFER = 0.15; // 150ms
+const INTERACT_BUFFER = 0.18; // 180ms so quick single-tap E is never dropped between frames
 const CAPSULE_HEIGHT = 1.8;
 const CAPSULE_RADIUS = 0.3;
 const CAPSULE_HALF_HEIGHT = CAPSULE_HEIGHT * 0.5;
@@ -101,13 +102,36 @@ export class CharacterController {
     private wasGrounded = false;
     private timeSinceGrounded = 0;
     private timeSinceJumpPressed = 999;
+    private timeSinceInteractPressed = 999;
     private inElevatorTransit = false;
 
     public model!: CharacterModel;
     private promptEl: HTMLElement | null = null;
+    private promptTextEl: HTMLElement | null = null;
+    private crosshairEl: HTMLElement | null = null;
     private noticeOverlayEl: HTMLElement | null = null;
+    private hudKeyEls: Map<string, Element> = new Map();
+    private lastPromptVisible: boolean | null = null;
+    private lastPromptText = '';
+    private physicsDirty = true;
     private activeReadTriggerId: string | null = null;
     private currentSitTrigger: InteractionTrigger | null = null;
+
+    // Pre-allocated scratch vectors/rays to eliminate per-frame GC allocations
+    private readonly _downDir = new Vector3(0, -1, 0);
+    private readonly _groundRay = new Ray(Vector3.Zero(), new Vector3(0, -1, 0), CAPSULE_HALF_HEIGHT + GROUND_EPSILON);
+    private readonly _stepLowRay = new Ray(Vector3.Zero(), Vector3.Forward(), STEP_CHECK_DISTANCE);
+    private readonly _stepHighRay = new Ray(Vector3.Zero(), Vector3.Forward(), STEP_CHECK_DISTANCE);
+    private readonly _stepDir = new Vector3();
+    private readonly _forward = new Vector3();
+    private readonly _right = new Vector3();
+    private readonly _moveInput = new Vector3();
+    private readonly _velocity = new Vector3();
+    private readonly _camTarget = new Vector3();
+    private readonly _collisionPredicate = (m: any) => m !== this.mesh && m.checkCollisions;
+    private readonly _moveVectorObj = { x: 0, z: 0 };
+    private readonly _movementInput: MovementInput = { moveVector: this._moveVectorObj, runHeld: false };
+    private readonly _physicsState: PhysicsState = { grounded: false, verticalVelocity: 0, timeSinceGrounded: 0 };
 
     /**
      * Fired when the player sits at a workstation desk or couch.
@@ -164,7 +188,8 @@ export class CharacterController {
     }
 
     private setupCamera() {
-        this.camera = new ArcRotateCamera("camera", 0, Math.PI / 2.8, 3.2, this.mesh.position, this.scene);
+        const initialTarget = this.mesh.position.add(new Vector3(0, 1.5, 0));
+        this.camera = new ArcRotateCamera("camera", 0, Math.PI / 2.8, 3.2, initialTarget, this.scene);
         this.camera.attachControl(this.canvas, true);
         
         // Natural, responsive mouse look sensitivity
@@ -199,6 +224,7 @@ export class CharacterController {
                 const key = evt.sourceEvent.key.toLowerCase();
                 this.inputMap[key] = true;
                 if (key === ' ') this.timeSinceJumpPressed = 0;
+                if (key === 'e') this.timeSinceInteractPressed = 0;
                 this.updateHudKey(key, true);
             })
         );
@@ -211,8 +237,17 @@ export class CharacterController {
         );
 
         this.canvas.addEventListener("click", () => {
-            if (!this.pointerLocked && this.controlsActive) {
-                this.canvas.requestPointerLock();
+            if (!this.pointerLocked && this.controlsActive && typeof this.canvas.requestPointerLock === 'function') {
+                try {
+                    const maybePromise = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+                    if (maybePromise && typeof maybePromise.catch === 'function') {
+                        maybePromise.catch(() => {
+                            // Ignore WrongDocumentError / user-gesture rejections in embedded webviews
+                        });
+                    }
+                } catch {
+                    // Ignore synchronous pointer lock rejections
+                }
             }
         });
 
@@ -222,15 +257,21 @@ export class CharacterController {
     }
 
     private updateHudKey(key: string, isDown: boolean) {
-        const kbd = document.querySelector(`.hud-kbd[data-key="${key}"]`);
-        if (kbd) {
-            if (isDown) kbd.classList.add('hud-kbd--active');
-            else kbd.classList.remove('hud-kbd--active');
+        let kbd = this.hudKeyEls.get(key);
+        if (kbd === undefined) {
+            const found = document.querySelector(`.hud-kbd[data-key="${key}"]`);
+            if (!found) return;
+            this.hudKeyEls.set(key, found);
+            kbd = found;
         }
+        if (isDown) kbd.classList.add('hud-kbd--active');
+        else kbd.classList.remove('hud-kbd--active');
     }
 
     private setupUI() {
         this.promptEl = document.getElementById("interactionPrompt");
+        this.promptTextEl = document.getElementById("interactionPromptText");
+        this.crosshairEl = document.getElementById("crosshair");
         this.noticeOverlayEl = document.getElementById("noticeOverlay");
     }
 
@@ -329,21 +370,17 @@ export class CharacterController {
     private tryAutoStepUp(moveInput: Vector3, dt: number) {
         if (!this.isGrounded || this.verticalVelocity > 0 || moveInput.lengthSquared() === 0) return;
 
-        const direction = moveInput.normalizeToNew();
+        moveInput.normalizeToRef(this._stepDir);
         const footY = this.mesh.position.y - CAPSULE_HALF_HEIGHT;
-        const lowOrigin = new Vector3(this.mesh.position.x, footY + 0.05, this.mesh.position.z);
-        const lowHit = this.scene.pickWithRay(
-            new Ray(lowOrigin, direction, STEP_CHECK_DISTANCE),
-            (m) => m !== this.mesh && m.checkCollisions,
-        );
+        this._stepLowRay.origin.set(this.mesh.position.x, footY + 0.05, this.mesh.position.z);
+        this._stepLowRay.direction.copyFrom(this._stepDir);
+        const lowHit = this.scene.pickWithRay(this._stepLowRay, this._collisionPredicate);
 
         if (!lowHit?.hit) return;
 
-        const highOrigin = new Vector3(lowOrigin.x, lowOrigin.y + MAX_STEP_HEIGHT, lowOrigin.z);
-        const highHit = this.scene.pickWithRay(
-            new Ray(highOrigin, direction, STEP_CHECK_DISTANCE),
-            (m) => m !== this.mesh && m.checkCollisions,
-        );
+        this._stepHighRay.origin.set(this.mesh.position.x, footY + 0.05 + MAX_STEP_HEIGHT, this.mesh.position.z);
+        this._stepHighRay.direction.copyFrom(this._stepDir);
+        const highHit = this.scene.pickWithRay(this._stepHighRay, this._collisionPredicate);
 
         if (highHit?.hit) return;
 
@@ -356,12 +393,16 @@ export class CharacterController {
         const dt = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.1);
 
         if (this.inElevatorTransit) {
-            if (this.promptEl) this.promptEl.style.display = "none";
+            if (this.promptEl && this.lastPromptVisible !== false) {
+                this.promptEl.style.display = "none";
+                this.lastPromptVisible = false;
+            }
             this.dispatchNetworkState();
             return;
         }
         
         this.timeSinceJumpPressed += dt;
+        this.timeSinceInteractPressed += dt;
         
         let action: ActionEvent | null = null;
         const rawEscapePressed = this.inputMap['escape'] === true;
@@ -376,16 +417,20 @@ export class CharacterController {
             // The prompt is only ever set in the "not sitting" branch below —
             // without this it stays stuck showing "[E] Sit" the whole time
             // the player is seated.
-            if (this.promptEl) this.promptEl.style.display = "none";
+            if (this.promptEl && this.lastPromptVisible !== false) {
+                this.promptEl.style.display = "none";
+                this.lastPromptVisible = false;
+            }
 
             // Check exit conditions (E, Esc, or WASD movement)
             const rawMovement = this.inputMap['w'] || this.inputMap['a'] || this.inputMap['s'] || this.inputMap['d'];
-            if (this.inputMap['e'] || escapePressed || rawEscapePressed || rawMovement) {
+            if (this.inputMap['e'] || this.timeSinceInteractPressed <= INTERACT_BUFFER || escapePressed || rawEscapePressed || rawMovement) {
                 action = { type: 'STAND' };
                 this.inputMap['e'] = false; // consume
+                this.timeSinceInteractPressed = 999;
                 this.inputMap['escape'] = false;
                 
-                // Unsnap to the open aisle behind the chair on ground level
+                // Unsnap to the open aisle behind the chair on the player's CURRENT floor
                 if (this.currentSitTrigger?.standPosition) {
                     this.mesh.position = this.currentSitTrigger.standPosition.clone();
                 } else {
@@ -394,10 +439,16 @@ export class CharacterController {
                     const backZ = -Math.cos(facingAngle) * 0.8;
                     this.mesh.position.x += backX;
                     this.mesh.position.z += backZ;
+                    const floorBaseY = this.mesh.position.y > 7.0 ? 14.0 : 0.0;
+                    this.mesh.position.y = floorBaseY + CAPSULE_HALF_HEIGHT;
                 }
-                this.mesh.position.y = CAPSULE_HALF_HEIGHT;
+                if (this.currentSitTrigger?.standPosition) {
+                    const floorBaseY = this.currentSitTrigger.standPosition.y > 7.0 ? 14.0 : 0.0;
+                    this.mesh.position.y = floorBaseY + CAPSULE_HALF_HEIGHT;
+                }
                 this.verticalVelocity = 0;
                 this.isGrounded = true;
+                this.physicsDirty = true;
                 this.currentSitTrigger = null;
 
                 // Release camera from seated position back to character head height
@@ -410,38 +461,51 @@ export class CharacterController {
                 this.onStand?.();
             }
         } else {
-            // Find nearest trigger
+            // Find nearest trigger using squared distance (avoids sqrt per trigger)
             let nearest: InteractionTrigger | null = null;
-            let minDist = Infinity;
-            
-            for (const t of this.env.triggers) {
-                const dist = Vector3.Distance(this.mesh.position, t.position);
-                if (dist <= t.radius && dist < minDist) {
-                    minDist = dist;
+            let minDistSq = Infinity;
+            const px = this.mesh.position.x;
+            const py = this.mesh.position.y;
+            const pz = this.mesh.position.z;
+
+            for (let i = 0; i < this.env.triggers.length; i++) {
+                const t = this.env.triggers[i];
+                const dx = px - t.position.x;
+                const dy = py - t.position.y;
+                const dz = pz - t.position.z;
+                const distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq <= t.radius * t.radius && distSq < minDistSq) {
+                    minDistSq = distSq;
                     nearest = t;
                 }
             }
-            
+
             if (this.promptEl) {
-                const crosshair = document.getElementById("crosshair");
                 if (nearest) {
-                    this.promptEl.style.display = "flex";
-                    const promptTextEl = document.getElementById("interactionPromptText");
+                    if (this.lastPromptVisible !== true) {
+                        this.promptEl.style.display = "flex";
+                        this.lastPromptVisible = true;
+                        if (this.crosshairEl) this.crosshairEl.classList.add("hud-crosshair--active");
+                    }
                     const rawText = nearest.promptText || (nearest.type === 'SIT' ? "Sit at Station" : "Inspect Board");
                     const cleanText = rawText.replace(/^\[E\]\s*/i, '');
-                    if (promptTextEl) {
-                        promptTextEl.innerText = cleanText;
-                    } else {
-                        this.promptEl.innerText = rawText;
+                    if (this.lastPromptText !== cleanText) {
+                        this.lastPromptText = cleanText;
+                        if (this.promptTextEl) {
+                            this.promptTextEl.innerText = cleanText;
+                        } else {
+                            this.promptEl.innerText = rawText;
+                        }
                     }
-                    if (crosshair) crosshair.classList.add("hud-crosshair--active");
-                } else {
+                } else if (this.lastPromptVisible !== false) {
                     this.promptEl.style.display = "none";
-                    if (crosshair) crosshair.classList.remove("hud-crosshair--active");
+                    this.lastPromptVisible = false;
+                    if (this.crosshairEl) this.crosshairEl.classList.remove("hud-crosshair--active");
                 }
             }
-            if (nearest && this.inputMap['e']) {
+            if (nearest && (this.inputMap['e'] || this.timeSinceInteractPressed <= INTERACT_BUFFER)) {
                 this.inputMap['e'] = false; // consume
+                this.timeSinceInteractPressed = 999;
                 if (nearest.type === 'SIT' && nearest.snapPosition) {
                     action = { type: 'SIT' };
                     this.currentSitTrigger = nearest;
@@ -488,6 +552,18 @@ export class CharacterController {
         }
 
         // 2. Physics & Ground Check (Raycast)
+        const hasMoveInput =
+            this.controlsActive &&
+            this.model.animState !== 'sit' &&
+            this.model.animState !== 'sitDown' &&
+            !!(this.inputMap['w'] || this.inputMap['s'] || this.inputMap['a'] || this.inputMap['d']);
+        const jumpWillFire =
+            this.model.animState !== 'sit' &&
+            this.model.animState !== 'standUp' &&
+            this.model.animState !== 'sitDown' &&
+            this.timeSinceJumpPressed <= JUMP_BUFFER &&
+            this.timeSinceGrounded <= COYOTE_TIME;
+
         const isSeated = this.model.animState === 'sit' || this.model.animState === 'sitDown';
         if (isSeated && this.currentSitTrigger?.snapPosition) {
             // Keep seated height fixed at the snapPosition to prevent ground raycast
@@ -496,9 +572,14 @@ export class CharacterController {
             this.verticalVelocity = 0;
             this.isGrounded = true;
             this.timeSinceGrounded = 0;
+        } else if (this.isGrounded && !hasMoveInput && !jumpWillFire && this.verticalVelocity === 0 && !this.physicsDirty) {
+            // Idle fast-path: skip full-scene ground raycast when grounded and stationary
+            this.wasGrounded = true;
         } else {
-            const ray = new Ray(this.mesh.position.clone(), new Vector3(0, -1, 0), CAPSULE_HALF_HEIGHT + GROUND_EPSILON);
-            const hit = this.scene.pickWithRay(ray, (m) => m.name !== "player" && m.checkCollisions);
+            this.physicsDirty = false;
+            this._groundRay.origin.copyFrom(this.mesh.position);
+            this._groundRay.direction.copyFrom(this._downDir);
+            const hit = this.scene.pickWithRay(this._groundRay, this._collisionPredicate);
             this.wasGrounded = this.isGrounded;
 
             if (hit?.hit) {
@@ -541,27 +622,26 @@ export class CharacterController {
             action = action ?? { type: 'JUMP_START' };
         }
 
-        const physicsState: PhysicsState = {
-            grounded: this.isGrounded,
-            verticalVelocity: this.verticalVelocity,
-            timeSinceGrounded: this.timeSinceGrounded,
-        };
+        this._physicsState.grounded = this.isGrounded;
+        this._physicsState.verticalVelocity = this.verticalVelocity;
+        this._physicsState.timeSinceGrounded = this.timeSinceGrounded;
 
         // 3. WASD Movement
-        let forward = this.camera.getDirection(Vector3.Forward());
-        let right = this.camera.getDirection(Vector3.Right());
-        forward.y = 0; forward.normalize();
-        right.y = 0; right.normalize();
+        this.camera.getDirectionToRef(Vector3.Forward(), this._forward);
+        this.camera.getDirectionToRef(Vector3.Right(), this._right);
+        this._forward.y = 0; this._forward.normalize();
+        this._right.y = 0; this._right.normalize();
 
-        const moveInput = new Vector3(0, 0, 0);
+        const moveInput = this._moveInput;
+        moveInput.set(0, 0, 0);
         if (this.controlsActive && this.model.animState !== 'sit' && this.model.animState !== 'sitDown') {
-            if (this.inputMap['w']) moveInput.addInPlace(forward);
-            if (this.inputMap['s']) moveInput.subtractInPlace(forward);
-            if (this.inputMap['d']) moveInput.addInPlace(right);
-            if (this.inputMap['a']) moveInput.subtractInPlace(right);
+            if (this.inputMap['w']) moveInput.addInPlace(this._forward);
+            if (this.inputMap['s']) moveInput.subtractInPlace(this._forward);
+            if (this.inputMap['d']) moveInput.addInPlace(this._right);
+            if (this.inputMap['a']) moveInput.subtractInPlace(this._right);
         }
 
-        const runHeld = this.controlsActive && this.inputMap['shift'];
+        const runHeld = !!(this.controlsActive && this.inputMap['shift']);
         let speed = runHeld ? RUN_SPEED : WALK_SPEED;
         
         if (moveInput.lengthSquared() > 0) {
@@ -578,26 +658,32 @@ export class CharacterController {
             this.mesh.rotation.y += diff * 10 * dt;
         }
 
-        const input: MovementInput = {
-            moveVector: { x: moveInput.x, z: moveInput.z },
-            runHeld: runHeld
-        };
+        this._moveVectorObj.x = moveInput.x;
+        this._moveVectorObj.z = moveInput.z;
+        this._movementInput.runHeld = runHeld;
 
         // Apply movement using collision
-        const velocity = moveInput.scale(speed * dt);
+        const velocity = this._velocity;
+        moveInput.scaleToRef(speed * dt, velocity);
         velocity.y = this.verticalVelocity * dt;
         
         if (this.model.animState !== 'sit' && this.model.animState !== 'sitDown') {
-            this.tryAutoStepUp(moveInput, dt);
-            this.mesh.moveWithCollisions(velocity);
+            if (moveInput.lengthSquared() > 0 || this.verticalVelocity !== 0) {
+                this.tryAutoStepUp(moveInput, dt);
+                this.mesh.moveWithCollisions(velocity);
+                this.physicsDirty = true;
+            }
         }
 
         // Update Camera Target (Spring Arm)
         if (this.model.animState !== 'sit' && this.model.animState !== 'sitDown') {
             const floorBaseY = this.mesh.position.y > 7.0 ? 14.0 : 0.0;
-            const camTarget = this.mesh.position.add(new Vector3(0, 1.5, 0));
-            camTarget.y = Math.min(camTarget.y, floorBaseY + 2.5); // stay clear of the ceiling at jump apex
-            this.camera.target = Vector3.Lerp(this.camera.target, camTarget, 10 * dt);
+            this._camTarget.set(
+                this.mesh.position.x,
+                Math.min(this.mesh.position.y + 1.5, floorBaseY + 2.5),
+                this.mesh.position.z,
+            );
+            Vector3.LerpToRef(this.camera.target, this._camTarget, 10 * dt, this.camera.target);
         }
 
         // Dynamically constrain camera beta limits so the camera never clips through
@@ -621,7 +707,7 @@ export class CharacterController {
         }
 
         // 4. Update Animation State Machine
-        const nextState = nextAnimState(this.model.animState, input, physicsState, action);
+        const nextState = nextAnimState(this.model.animState, this._movementInput, this._physicsState, action);
         if (nextState !== this.model.animState) {
             this.model.playAnim(nextState);
         }
@@ -644,7 +730,11 @@ export class CharacterController {
     }
 
     private lastSendTime = 0;
-    private lastSendPayload = "";
+    private lastSentX = NaN;
+    private lastSentY = NaN;
+    private lastSentZ = NaN;
+    private lastSentRotY = NaN;
+    private lastSentAnim = '';
     public onNetworkMove?: (payload: { x: number, y: number, z: number, rotationY: number, animState: string }) => void;
 
     public dispatchNetworkState(force = false) {
@@ -653,18 +743,26 @@ export class CharacterController {
         const now = performance.now();
         if (!force && now - this.lastSendTime < 67) return; // 15Hz cap
 
-        const payload = {
-            x: this.mesh.position.x,
-            y: this.mesh.position.y,
-            z: this.mesh.position.z,
-            rotationY: this.mesh.rotation.y,
-            animState: this.model.animState,
-        };
+        const x = this.mesh.position.x;
+        const y = this.mesh.position.y;
+        const z = this.mesh.position.z;
+        const rotationY = this.mesh.rotation.y;
+        const animState = this.model.animState;
 
-        const json = JSON.stringify(payload);
-        if (force || json !== this.lastSendPayload) {
-            this.onNetworkMove(payload);
-            this.lastSendPayload = json;
+        if (
+            force ||
+            x !== this.lastSentX ||
+            y !== this.lastSentY ||
+            z !== this.lastSentZ ||
+            rotationY !== this.lastSentRotY ||
+            animState !== this.lastSentAnim
+        ) {
+            this.onNetworkMove({ x, y, z, rotationY, animState });
+            this.lastSentX = x;
+            this.lastSentY = y;
+            this.lastSentZ = z;
+            this.lastSentRotY = rotationY;
+            this.lastSentAnim = animState;
             this.lastSendTime = now;
         }
     }
@@ -674,7 +772,11 @@ export class CharacterController {
         if (inElevator) {
             this.verticalVelocity = 0;
             this.isGrounded = true;
-            if (this.promptEl) this.promptEl.style.display = "none";
+            this.physicsDirty = true;
+            if (this.promptEl && this.lastPromptVisible !== false) {
+                this.promptEl.style.display = "none";
+                this.lastPromptVisible = false;
+            }
         }
     }
 
@@ -723,6 +825,7 @@ export class CharacterController {
             }
             this.verticalVelocity = 0;
             this.isGrounded = true;
+            this.physicsDirty = true;
             this.currentSitTrigger = null;
             this.camera.target = this.mesh.position.add(new Vector3(0, 1.5, 0));
             this.model.playAnim('idle');

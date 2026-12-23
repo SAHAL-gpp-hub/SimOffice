@@ -24,9 +24,17 @@ import Redis from 'ioredis';
           ttl: 60000,
         },
       ],
-      storage: new ThrottlerStorageRedisService(
-        new Redis(process.env.REDIS_URL || 'redis://localhost:6379'),
-      ),
+      ...(process.env.REDIS_URL
+        ? {
+            storage: new ThrottlerStorageRedisService(
+              new Redis(process.env.REDIS_URL, {
+                lazyConnect: true,
+                maxRetriesPerRequest: 1,
+                enableReadyCheck: false,
+              }),
+            ),
+          }
+        : {}),
     }),
     DbModule,
     AuthModule,

@@ -13,6 +13,18 @@ import { joinSession, updateCharacter, isApiError } from '../api/roster';
 import { loginTeacher } from '../api/auth';
 import { useShellStore } from './store';
 import { enterWorld, ensureEngineInitialized } from './engineBridge';
+import { COLOR_SCHEMES } from './appearanceCatalog';
+
+function pickDistinctColorScheme(name: string): string {
+  // Keep slate-grey out of auto-assignment so avatars always look colorful and distinct
+  const palette = COLOR_SCHEMES.filter((c) => c.id !== 'default' && c.id !== 'slate-grey');
+  if (palette.length === 0) return 'default';
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length].id;
+}
 
 const ERROR_MESSAGES: Record<number, Record<string, string>> = {
   404: {
@@ -187,9 +199,13 @@ export function JoinScreen() {
     urlParams.get('teacher') === '1' ? 'teacher' : 'student'
   );
 
-  // Student form state
-  const [joinCode, setJoinCode] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  // Student form state (pre-filled with seeded demo session for effortless interviewer review)
+  const [joinCode, setJoinCode] = useState(
+    () => urlParams.get('joinCode')?.toUpperCase().slice(0, 36) || 'DEMO01'
+  );
+  const [displayName, setDisplayName] = useState(
+    () => urlParams.get('name')?.slice(0, 30) || 'Alex Reviewer'
+  );
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
 
@@ -250,15 +266,16 @@ export function JoinScreen() {
       // JIT initialization: spin up the 3D Babylon engine now that user has authenticated
       await ensureEngineInitialized();
 
-      // Enter the world directly without blocking with character customization modal
-      const hasAppearance = Object.keys(result.appearance || {}).length > 0;
+      // Enter the world directly with a distinct auto-assigned color scheme so teammates don't look identical
+      const hasAppearance = Object.keys(result.appearance || {}).length > 0 && (result.appearance as any).colorScheme !== 'default';
+      const resolvedDisplayName = result.displayName || displayName.trim();
       const finalAppearance = hasAppearance
         ? (result.appearance as { colorScheme: string })
-        : { colorScheme: 'default' };
+        : { colorScheme: pickDistinctColorScheme(resolvedDisplayName) };
 
       const enrichedResult = {
         ...result,
-        displayName: result.displayName || displayName.trim(),
+        displayName: resolvedDisplayName,
         appearance: finalAppearance,
       };
 
@@ -406,11 +423,24 @@ export function JoinScreen() {
                   type="text"
                   value={passcode}
                   onChange={(e) => setPasscode(e.target.value.toUpperCase())}
-                  placeholder="WOLF-42"
+                  placeholder="DEMO-42"
                   autoComplete="off"
                   disabled={loading}
                 />
               </div>
+              <button
+                type="button"
+                className="terminal-passcode-toggle"
+                style={{ marginTop: '6px' }}
+                onClick={() => {
+                  setJoinCode('DEMO01');
+                  setDisplayName('Demo Engineer');
+                  setPasscode('DEMO-42');
+                }}
+                disabled={loading}
+              >
+                Use seeded returning demo account (Demo Engineer · DEMO-42)
+              </button>
             </div>
           )}
 
@@ -524,7 +554,10 @@ export function JoinScreen() {
       {/* Footer Info */}
       <div className="terminal-footer-hint">
         <InfoIcon />
-        <span>Don't have a join code? Ask your instructor.</span>
+        <span>
+          Demo credentials pre-filled (Student: <strong>DEMO01</strong> · Staff:{' '}
+          <strong>teacher@simoffice.edu</strong> / <strong>Password123!</strong>).
+        </span>
       </div>
     </div>
   );

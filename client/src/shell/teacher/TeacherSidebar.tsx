@@ -1,5 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import type { DashboardTeam } from './types';
+import {
+  formatDepartmentLabel,
+  type DashboardTeam,
+  type ProblemSummary,
+} from './types';
 import {
   IconRadio,
   IconLightbulb,
@@ -14,31 +18,35 @@ import {
   IconUsers,
   IconAward,
   IconAlertCircle,
+  IconLayers,
 } from './icons';
 import { teacherEventBus, type TimelineEvent } from './eventBus';
 
 interface Props {
   teams: DashboardTeam[];
-  onBroadcast: (text: string) => Promise<void>;
-  onSendHint: (teamId: string, message: string) => void;
+  problem?: ProblemSummary;
+  onBroadcast: (text: string, teamId?: string | null) => Promise<void>;
+  onSendHint: (teamId: string, message: string) => Promise<void>;
   onOpenEndSession: () => void;
-  isSimulatedDemo?: boolean;
+  onOpenProblemModal?: () => void;
 }
 
 export function TeacherSidebar({
   teams,
+  problem,
   onBroadcast,
   onSendHint,
   onOpenEndSession,
+  onOpenProblemModal,
 }: Props) {
   const [activeSidebarTab, setActiveSidebarTab] = useState<'feed' | 'guide'>('feed');
   const [broadcastText, setBroadcastText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [showSolutionDiff, setShowSolutionDiff] = useState(false);
+  const [selectedTeamId, setSelectedTeamId] = useState<string>('');
   const [dispatchedClue, setDispatchedClue] = useState<number | null>(null);
   const [events, setEvents] = useState<TimelineEvent[]>(() => teacherEventBus.getEvents());
 
-  // Subscribe to live event bus
   useEffect(() => {
     const unsubscribe = teacherEventBus.subscribe(() => {
       setEvents(teacherEventBus.getEvents());
@@ -46,41 +54,35 @@ export function TeacherSidebar({
     return unsubscribe;
   }, []);
 
-  const targetTeam = teams[0];
+  useEffect(() => {
+    if (teams.length === 0) {
+      setSelectedTeamId('');
+    } else if (!selectedTeamId || !teams.some((t) => t.teamId === selectedTeamId)) {
+      setSelectedTeamId(teams[0].teamId);
+    }
+  }, [teams, selectedTeamId]);
+
+  const targetTeam = teams.find((t) => t.teamId === selectedTeamId) || teams[0];
   const deptDisplayName = targetTeam
-    ? targetTeam.departmentCode
-      ? `${targetTeam.departmentCode.toUpperCase()} Team`
-      : 'Backend Engine Room'
+    ? formatDepartmentLabel(targetTeam.departmentCode)
     : 'Classroom Teams';
 
-  // Progressive clues
-  const progressiveClues = [
-    {
-      level: 1,
-      badge: 'CLUE 1 · NUDGE',
-      title: 'Inspect Decrement Condition',
-      text: 'Inspect the decrement logic in src/index.js. Notice how inventory counts handle rapid consecutive checkout requests.',
-    },
-    {
-      level: 2,
-      badge: 'CLUE 2 · TARGET LINE',
-      title: 'Check Boundary Guard',
-      text: 'Look at the stock validation check before reducing quantity. Ensure inventory does not decrement when available count is zero.',
-    },
-    {
-      level: 3,
-      badge: 'CLUE 3 · DIRECT FIX',
-      title: 'Apply Allocation Guard',
-      text: 'Add check: if (inventory[itemId] < requestedQty) { throw new Error("INSUFFICIENT_STOCK"); } before updating inventory count.',
-    },
-  ];
+  const guideProblem = targetTeam?.problem || problem;
+  const clues = guideProblem?.clues || [];
+  const diffLines = guideProblem?.solutionDiff || [];
+  const diagCheck = guideProblem?.checks.find((c) => c.checkType === 'diagnostic');
+  const fullCheck = guideProblem?.checks.find((c) => c.checkType === 'full_fix');
 
-  const handlePushClue = (level: number, title: string, text: string) => {
+  const handlePushClue = async (level: number, title: string, text: string) => {
     if (!targetTeam) return;
-    onSendHint(targetTeam.teamId, text);
-    teacherEventBus.recordHintSent(deptDisplayName, title, text);
-    setDispatchedClue(level);
-    setTimeout(() => setDispatchedClue(null), 2500);
+    try {
+      await onSendHint(targetTeam.teamId, text);
+      teacherEventBus.recordHintSent(deptDisplayName, title, text);
+      setDispatchedClue(level);
+      setTimeout(() => setDispatchedClue(null), 2500);
+    } catch {
+      // Toast shown by parent
+    }
   };
 
   const handleBroadcastSubmit = async (e: React.FormEvent) => {
@@ -90,15 +92,16 @@ export function TeacherSidebar({
     const msg = broadcastText.trim();
     setIsSending(true);
     try {
-      await onBroadcast(msg);
+      await onBroadcast(msg, null);
       teacherEventBus.addAnnouncement(msg, 'All Workstations');
       setBroadcastText('');
+    } catch {
+      // Toast shown by parent
     } finally {
       setIsSending(false);
     }
   };
 
-  // Helper for event type icon
   const getEventIcon = (type: TimelineEvent['type']) => {
     switch (type) {
       case 'check':
@@ -128,8 +131,8 @@ export function TeacherSidebar({
           className={`tc-sidebar-tab ${activeSidebarTab === 'feed' ? 'tc-sidebar-tab--active' : ''}`}
           onClick={() => setActiveSidebarTab('feed')}
         >
-          <IconRadio size={14} />
-          <span>Live Activity</span>
+          <IconRadio size={13} />
+          <span>Activity</span>
         </button>
 
         <button
@@ -137,20 +140,18 @@ export function TeacherSidebar({
           className={`tc-sidebar-tab ${activeSidebarTab === 'guide' ? 'tc-sidebar-tab--active' : ''}`}
           onClick={() => setActiveSidebarTab('guide')}
         >
-          <IconLightbulb size={14} />
-          <span>Incident Guide</span>
+          <IconLightbulb size={13} />
+          <span>Guide</span>
         </button>
       </div>
 
-      {/* 2. Tab Content: Live Feed */}
+      {/* 2. Tab Content */}
       {activeSidebarTab === 'feed' ? (
         <>
           <div className="tc-timeline" role="log" aria-live="polite">
             {events.map((evt) => (
               <div key={evt.id} className="tc-timeline-item">
-                <div className="tc-timeline-icon">
-                  {getEventIcon(evt.type)}
-                </div>
+                <div className="tc-timeline-icon">{getEventIcon(evt.type)}</div>
                 <div className="tc-timeline-content">
                   <div className="tc-timeline-header">
                     <span className="tc-timeline-title">{evt.title}</span>
@@ -162,13 +163,13 @@ export function TeacherSidebar({
             ))}
           </div>
 
-          {/* Quick Intercom / Broadcast Bar */}
+          {/* Quick Broadcast Bar */}
           <div className="tc-broadcast-bar">
             <form onSubmit={handleBroadcastSubmit} className="tc-broadcast-form">
               <input
                 type="text"
                 className="tc-broadcast-input"
-                placeholder="Broadcast directive to all student screens…"
+                placeholder="Broadcast to all students…"
                 value={broadcastText}
                 onChange={(e) => setBroadcastText(e.target.value)}
                 disabled={isSending}
@@ -177,7 +178,7 @@ export function TeacherSidebar({
                 type="submit"
                 className="tc-btn tc-btn--primary"
                 disabled={!broadcastText.trim() || isSending}
-                style={{ padding: '6px 14px' }}
+                style={{ padding: '6px 12px', flexShrink: 0 }}
                 title="Send system-wide broadcast"
               >
                 <IconSend size={13} />
@@ -187,40 +188,74 @@ export function TeacherSidebar({
           </div>
         </>
       ) : (
-        /* 3. Tab Content: Incident Guide & Solution */
         <div className="tc-guide-body">
           {/* Scenario Overview */}
           <div className="tc-guide-scenario-box">
-            <h4 className="tc-guide-title">OmniCart Inventory Incident</h4>
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px', marginBottom: '6px' }}>
+              <h4 className="tc-guide-title" style={{ margin: 0 }}>
+                {guideProblem?.title || 'Incident Guide'}
+              </h4>
+              {onOpenProblemModal && (
+                <button
+                  type="button"
+                  className="tc-btn-subtle"
+                  style={{ padding: '2px 7px', fontSize: '10.5px', flexShrink: 0 }}
+                  onClick={onOpenProblemModal}
+                >
+                  <IconLayers size={11} />
+                  <span>Switch</span>
+                </button>
+              )}
+            </div>
             <p className="tc-guide-desc">
-              Customers report stock counts dropping below zero during checkout bursts. Students must enforce stock guards in <code>src/index.js</code>.
+              {guideProblem?.briefing || 'Select a problem to view briefing and solution details.'}
             </p>
             <div className="tc-guide-meta-grid">
-              <div className="tc-guide-meta-item">
-                <span>Target Service</span>
-                <strong>cart-service (:8080)</strong>
+              <div className="tc-guide-meta-item" title={guideProblem?.serviceLabel}>
+                <span>Service</span>
+                <strong>{guideProblem?.serviceLabel || '—'}</strong>
               </div>
-              <div className="tc-guide-meta-item">
+              <div className="tc-guide-meta-item" title={guideProblem?.targetFile}>
                 <span>Target File</span>
-                <strong>src/index.js</strong>
+                <strong>{guideProblem?.targetFile || '—'}</strong>
               </div>
-              <div className="tc-guide-meta-item">
-                <span>Diagnostic Check</span>
-                <strong>check_logic</strong>
+              <div className="tc-guide-meta-item" title={diagCheck?.checkKey}>
+                <span>Diagnostic</span>
+                <strong>{diagCheck?.checkKey || '—'}</strong>
               </div>
-              <div className="tc-guide-meta-item">
-                <span>Verification Check</span>
-                <strong>check_full</strong>
+              <div className="tc-guide-meta-item" title={fullCheck?.checkKey}>
+                <span>Full Fix</span>
+                <strong>{fullCheck?.checkKey || '—'}</strong>
               </div>
             </div>
           </div>
 
-          {/* Instructor Clues */}
+          {/* Target Team Picker for Clue Push */}
+          {teams.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <label className="tc-section-micro-label" htmlFor="tc-guide-team-select">
+                Push Clues To Team
+              </label>
+              <select
+                id="tc-guide-team-select"
+                value={targetTeam?.teamId || ''}
+                onChange={(e) => setSelectedTeamId(e.target.value)}
+                className="tc-select"
+                style={{ width: '100%' }}
+              >
+                {teams.map((t) => (
+                  <option key={t.teamId} value={t.teamId}>
+                    {formatDepartmentLabel(t.departmentCode)} (#{t.teamId.slice(0, 6)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Progressive Clues */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-              Instructor Clues (Progressive)
-            </span>
-            {progressiveClues.map((clue) => {
+            <span className="tc-section-micro-label">Progressive Clues</span>
+            {clues.map((clue) => {
               const isDispatched = dispatchedClue === clue.level;
               return (
                 <div key={clue.level} className="tc-clue-card">
@@ -231,7 +266,7 @@ export function TeacherSidebar({
                       className="tc-btn tc-btn--hint"
                       style={{ padding: '2px 8px', fontSize: '10.5px' }}
                       onClick={() => handlePushClue(clue.level, clue.title, clue.text)}
-                      disabled={isDispatched}
+                      disabled={isDispatched || !targetTeam}
                     >
                       {isDispatched ? (
                         <>
@@ -239,7 +274,7 @@ export function TeacherSidebar({
                           <span>Sent</span>
                         </>
                       ) : (
-                        <span>Push to Team</span>
+                        <span>Push Clue</span>
                       )}
                     </button>
                   </div>
@@ -250,55 +285,53 @@ export function TeacherSidebar({
             })}
           </div>
 
-          {/* Reference Solution Diff */}
-          <div style={{ borderTop: '1px solid var(--tc-border)', paddingTop: '12px' }}>
-            <div
-              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: '8px' }}
-              onClick={() => setShowSolutionDiff(!showSolutionDiff)}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <IconKey size={14} color="var(--tc-purple)" />
-                <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#fff' }}>Reference Solution Diff</span>
-              </div>
-              <span style={{ fontSize: '11.5px', color: 'var(--tc-cyan)', display: 'flex', alignItems: 'center', gap: '3px' }}>
-                {showSolutionDiff ? (
-                  <>
-                    <span>Hide</span>
-                    <IconChevronDown size={12} />
-                  </>
-                ) : (
-                  <>
-                    <span>View Diff</span>
-                    <IconChevronRight size={12} />
-                  </>
-                )}
-              </span>
-            </div>
+          {/* Reference Solution Diff (accessible button) */}
+          {diffLines.length > 0 && (
+            <div style={{ borderTop: '1px solid var(--tc-border)', paddingTop: '12px' }}>
+              <button
+                type="button"
+                className="tc-diff-toggle-btn"
+                onClick={() => setShowSolutionDiff(!showSolutionDiff)}
+                aria-expanded={showSolutionDiff}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <IconKey size={14} color="var(--tc-purple)" />
+                  <span>Reference Solution Diff</span>
+                </span>
+                <span style={{ fontSize: '11.5px', color: 'var(--tc-cyan)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                  <span>{showSolutionDiff ? 'Hide' : 'View Diff'}</span>
+                  {showSolutionDiff ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+                </span>
+              </button>
 
-            {showSolutionDiff && (
-              <pre className="tc-code-diff">
-                <code>
-                  <span className="tc-diff-del">{'-  inventory[itemId] -= requestedQty;'}</span>
-                  {'\n'}
-                  <span className="tc-diff-add">{'+  if (inventory[itemId] < requestedQty) {'}</span>
-                  {'\n'}
-                  <span className="tc-diff-add">{'+    return res.status(400).json({ error: "INSUFFICIENT_STOCK" });'}</span>
-                  {'\n'}
-                  <span className="tc-diff-add">{'+  }'}</span>
-                  {'\n'}
-                  <span className="tc-diff-add">{'+  inventory[itemId] -= requestedQty;'}</span>
-                </code>
-              </pre>
-            )}
-          </div>
+              {showSolutionDiff && (
+                <pre className="tc-code-diff" style={{ marginTop: '8px' }}>
+                  <code>
+                    {diffLines.map((line, i) => {
+                      const cls = line.startsWith('+')
+                        ? 'tc-diff-add'
+                        : line.startsWith('-')
+                        ? 'tc-diff-del'
+                        : 'tc-diff-ctx';
+                      return (
+                        <span key={i} className={cls}>
+                          {line || ' '}
+                        </span>
+                      );
+                    })}
+                  </code>
+                </pre>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* 4. Conclude Lab Box (Non-Punitive Mandate) */}
+      {/* 3. Conclude Lab Box */}
       <div className="tc-end-lab-box">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--tc-text-secondary)' }}>
-          <IconShield size={13} color="var(--tc-cyan)" />
-          <span>Non-punitive policy: Unresolved teams preserve partial progress.</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--tc-text-secondary)', fontWeight: 600 }}>
+          <IconShield size={13} color="var(--tc-rose)" style={{ flexShrink: 0 }} />
+          <span>Non-punitive policy: partial progress is preserved.</span>
         </div>
         <button
           type="button"

@@ -15,9 +15,11 @@ import {
 } from 'react';
 import { useShellStore } from './store';
 import { triggerStandAction } from './engineBridge';
+import { CodeEditor } from './CodeEditor';
 import * as api from '../api/workstation';
 import type {
   FileNode,
+  ProblemInfo,
   RunCheckResult,
 } from '../api/workstation';
 
@@ -249,6 +251,7 @@ export function WorkstationOverlay() {
 
   // ── Editor state (pre-initialized so editor opens instantaneously with zero blank state) ──
   const [overlayState, setOverlayState] = useState<OverlayState>('editing');
+  const [activeProblem, setActiveProblem] = useState<ProblemInfo | null>(null);
   const [files, setFiles] = useState<FileNode[]>(() => api.getFallbackFileTree(department));
   const [selectedFile, setSelectedFile] = useState<string | null>(defaultFile);
   const [editorContent, setEditorContent] = useState<string>(() => api.getFallbackContent(defaultFile, department));
@@ -264,6 +267,8 @@ export function WorkstationOverlay() {
   // ── Refs ────────────────────────────────────────────────────────────────
   const lastSavedContentRef = useRef<string>(api.getFallbackContent(defaultFile, department));
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectedFileRef = useRef<string | null>(selectedFile);
+  selectedFileRef.current = selectedFile;
 
   // ── Handle file selection ────────────────────────────────────────────────
   const handleFileSelect = useCallback(async (path: string) => {
@@ -281,30 +286,40 @@ export function WorkstationOverlay() {
     }
   }, [teamId, token, department]);
 
-  // ── Load file tree ───────────────────────────────────────────────────────
+  // ── Load file tree & active problem metadata ──────────────────────────────
   const loadFileTree = useCallback(async () => {
     try {
-      const { files: loaded } = await api.listFiles(teamId, token, department);
+      const [problemMeta, treeRes] = await Promise.all([
+        api.fetchWorkstationProblem(teamId, token, department),
+        api.listFiles(teamId, token, department),
+      ]);
+      if (problemMeta) {
+        setActiveProblem(problemMeta);
+      }
+      const preferredFile = problemMeta?.targetFile || defaultFile;
+      const loaded = treeRes?.files;
       if (loaded && loaded.length > 0) {
         setFiles(loaded);
         const target =
-          loaded.find(f => f.path === defaultFile) ||
+          loaded.find(f => f.path === preferredFile) ||
           loaded.find(f => f.path === 'src/index.js') ||
           loaded.find(f => f.type === 'file');
-        if (target && target.path !== selectedFile) {
-          handleFileSelect(target.path);
+        if (target) {
+          await handleFileSelect(target.path);
         }
       }
       setOverlayState('editing');
     } catch {
-      // Keep existing files, don't break the user's workflow
       console.warn(`[WorkstationOverlay] Using resilient in-memory file tree for ${department}`);
       setFiles(api.getFallbackFileTree(department));
       setOverlayState('editing');
     }
-  }, [teamId, token, department, defaultFile, selectedFile, handleFileSelect]);
+  }, [teamId, token, department, defaultFile, handleFileSelect]);
 
-  // Sync state whenever overlay opens or department changes
+  const loadFileTreeRef = useRef(loadFileTree);
+  loadFileTreeRef.current = loadFileTree;
+
+  // Sync state whenever overlay opens or department changes (avoid resetting on individual file selection)
   useEffect(() => {
     if (isOpen) {
       setOverlayState('editing');
@@ -314,16 +329,40 @@ export function WorkstationOverlay() {
       setRunCheckResult(null);
       setVerifyRows([]);
 
-      setSelectedFile(defaultFile);
-      setFiles(api.getFallbackFileTree(department));
-      const content = api.getFallbackContent(defaultFile, department);
-      setEditorContent(content);
-      lastSavedContentRef.current = content;
-
       // Background sync with container / server without locking UI
-      loadFileTree();
+      void loadFileTreeRef.current();
     }
-  }, [isOpen, department, defaultFile, loadFileTree]);
+  }, [isOpen, department, defaultFile]);
+
+  // Reload workspace live if instructor switches the session problem mid-lab
+  useEffect(() => {
+    const onProblemChanged = (e: Event) => {
+      const detail = (e as CustomEvent<Partial<ProblemInfo>>).detail;
+      if (detail?.title) {
+        setActiveProblem((prev) => ({
+          key: detail.key || prev?.key || '',
+          title: detail.title || prev?.title || '',
+          department: detail.department || prev?.department || department,
+          difficulty: detail.difficulty || prev?.difficulty || 'beginner',
+          category: detail.category || prev?.category || 'logic_bug',
+          targetFile: detail.targetFile || prev?.targetFile || defaultFile,
+          serviceLabel: detail.serviceLabel || prev?.serviceLabel || '',
+          briefing: detail.briefing || prev?.briefing || '',
+          goal: detail.goal || prev?.goal || '',
+          checks: detail.checks || prev?.checks || [],
+        }));
+      }
+      setResultPanelOpen(false);
+      setRunCheckResult(null);
+      setVerifyRows([]);
+      setOverlayState('editing');
+      if (isOpen) {
+        void loadFileTreeRef.current();
+      }
+    };
+    window.addEventListener('simoffice:problemChanged', onProblemChanged);
+    return () => window.removeEventListener('simoffice:problemChanged', onProblemChanged);
+  }, [isOpen, department, defaultFile]);
 
   // ── Handle code editing with auto-save ────────────────────────────────────
   const handleEditorChange = useCallback((newContent: string) => {
@@ -411,7 +450,7 @@ export function WorkstationOverlay() {
           <div className="ws-header__left">
             <div className="ws-header__status-badge">
               <span className="ws-header__beacon" />
-              <span>BACKEND SQUAD · TERMINAL 01</span>
+              <span>{department === 'frontend' ? 'FRONTEND SQUAD · TERMINAL 02' : 'BACKEND SQUAD · TERMINAL 01'}</span>
             </div>
             <h2 className="ws-header__title">OmniCart Incident Workstation</h2>
           </div>
@@ -433,13 +472,12 @@ export function WorkstationOverlay() {
         <div className="ws-briefing-banner" role="region" aria-label="Mission Briefing">
           <div className="ws-briefing-banner__header">
             <div className="ws-briefing-banner__tag">
-              <span className="ws-briefing-banner__badge">P1 CRITICAL</span>
-              <strong>{department === 'frontend' ? 'INCIDENT REPORT #8493:' : 'INCIDENT REPORT #8492:'}</strong>
-              <span style={{ color: '#e2e8f0' }}>
-                {department === 'frontend'
-                  ? 'OmniCart Storefront Cart Hydration & Immutability Freeze'
-                  : 'OmniCart Inventory Underflow'}
+              <span className="ws-briefing-banner__badge">
+                {activeProblem
+                  ? `${activeProblem.difficulty.toUpperCase()} · ${activeProblem.category === 'security_vulnerability' ? 'SECURITY' : activeProblem.category === 'misconfiguration' ? 'CONFIG' : 'BUG'}`
+                  : 'P1 CRITICAL'}
               </span>
+              <strong>{activeProblem ? activeProblem.title : (department === 'frontend' ? 'OmniCart Storefront Cart Hydration' : 'OmniCart Inventory Underflow')}</strong>
             </div>
             <button
               type="button"
@@ -452,7 +490,35 @@ export function WorkstationOverlay() {
           </div>
           {briefingOpen && (
             <div className="ws-briefing-banner__body">
-              {department === 'frontend' ? (
+              {activeProblem ? (
+                <>
+                  <p className="ws-briefing-banner__desc">
+                    {activeProblem.briefing}{' '}
+                    <button
+                      type="button"
+                      className="ws-briefing-file-chip"
+                      onClick={() => handleFileSelect(activeProblem.targetFile)}
+                    >
+                      {activeProblem.targetFile}
+                    </button>
+                    {activeProblem.key === 'storefront-cart' && (
+                      <>
+                        {' '}and{' '}
+                        <button
+                          type="button"
+                          className="ws-briefing-file-chip"
+                          onClick={() => handleFileSelect('src/utils/pricing.js')}
+                        >
+                          src/utils/pricing.js
+                        </button>
+                      </>
+                    )}
+                  </p>
+                  <div className="ws-briefing-banner__target">
+                    🎯 <strong>Goal:</strong> {activeProblem.goal}
+                  </div>
+                </>
+              ) : department === 'frontend' ? (
                 <>
                   <p className="ws-briefing-banner__desc">
                     Cart updates fail to render and discount calculations fail payment gateway validation. Investigate{' '}
@@ -474,7 +540,7 @@ export function WorkstationOverlay() {
                     .
                   </p>
                   <div className="ws-briefing-banner__target">
-                    🎯 <strong>Goal:</strong> Clone items array immutably in <code>addItem()</code> and round coupon discounts to 2 decimal places in <code>applyCoupon()</code>. Run informal check, then submit for verification.
+                    🎯 <strong>Goal:</strong> Clone items array immutably in <code>addItem()</code> and round coupon discounts to 2 decimal places in <code>applyCoupon()</code>.
                   </div>
                 </>
               ) : (
@@ -491,7 +557,7 @@ export function WorkstationOverlay() {
                     and patch the boundary condition.
                   </p>
                   <div className="ws-briefing-banner__target">
-                    🎯 <strong>Goal:</strong> Ensure <code>item.stock &gt;= quantity</code> before decrementing. Run informal check, then submit for verification.
+                    🎯 <strong>Goal:</strong> Ensure <code>item.stock &gt;= quantity</code> before decrementing.
                   </div>
                 </>
               )}
@@ -563,16 +629,19 @@ export function WorkstationOverlay() {
               </div>
 
               {selectedFile ? (
-                <textarea
+                <CodeEditor
                   id="ws-editor-textarea"
-                  className="ws-editor"
                   value={editorContent}
-                  onChange={(e) => handleEditorChange(e.target.value)}
+                  language={
+                    selectedFile.endsWith('.json')
+                      ? 'json'
+                      : selectedFile.endsWith('.js') || selectedFile.endsWith('.ts')
+                      ? 'js'
+                      : 'text'
+                  }
                   disabled={isWorking}
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  aria-label={`Code editor: ${selectedFile}`}
+                  ariaLabel={`Code editor: ${selectedFile}`}
+                  onChange={handleEditorChange}
                 />
               ) : (
                 <div className="ws-editor-empty">

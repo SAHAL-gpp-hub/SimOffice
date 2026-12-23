@@ -1,12 +1,19 @@
 import { useRef, useEffect, useState } from 'react';
-import { DEFAULT_HINT_PRESETS, type DashboardTeam } from './types';
+import {
+  DEFAULT_HINT_PRESETS,
+  formatDepartmentLabel,
+  type DashboardTeam,
+  type ProblemSummary,
+} from './types';
 import { IconLightbulb, IconSend } from './icons';
 import { teacherEventBus } from './eventBus';
 
 interface Props {
   isOpen: boolean;
   teams: DashboardTeam[];
+  problem?: ProblemSummary;
   selectedTeamId: string | null;
+  contextLabel?: string | null;
   onClose: () => void;
   onSendHint: (teamId: string, message: string) => Promise<void>;
 }
@@ -14,7 +21,9 @@ interface Props {
 export function TeacherHintModal({
   isOpen,
   teams,
+  problem,
   selectedTeamId,
+  contextLabel,
   onClose,
   onSendHint,
 }: Props) {
@@ -36,28 +45,18 @@ export function TeacherHintModal({
     if (!dialog) return;
 
     if (isOpen) {
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-    } else {
-      if (dialog.open) {
-        dialog.close();
-      }
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
     }
   }, [isOpen]);
-
-  const handlePresetClick = (text: string) => {
-    setMessage(text);
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeTeamId || !message.trim() || isSubmitting) return;
 
     const targetTeam = teams.find((t) => t.teamId === activeTeamId);
-    const targetDept = targetTeam?.departmentCode
-      ? `${targetTeam.departmentCode.toUpperCase()} Team`
-      : 'Target Squad';
+    const targetDept = formatDepartmentLabel(targetTeam?.departmentCode);
 
     setIsSubmitting(true);
     try {
@@ -72,74 +71,95 @@ export function TeacherHintModal({
     }
   };
 
-  const handleBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    const dialog = dialogRef.current;
-    if (e.target === dialog) {
-      onClose();
-    }
-  };
-
   if (!isOpen) return null;
 
   const targetTeam = teams.find((t) => t.teamId === activeTeamId);
+  const activeProblem = targetTeam?.problem || problem;
+  const onlineCount = (targetTeam?.roster || []).filter((r) => r.connected).length;
+
+  const presets =
+    activeProblem?.clues && activeProblem.clues.length > 0
+      ? activeProblem.clues.map((c) => ({
+          id: `clue-${c.level}`,
+          label: `Clue ${c.level}: ${c.title}`,
+          text: c.text,
+        }))
+      : DEFAULT_HINT_PRESETS.map((p) => ({
+          id: p.id,
+          label: p.label,
+          text: p.text,
+        }));
 
   return (
     <dialog
       ref={dialogRef}
       className="tc-modal"
-      onClick={handleBackdropClick}
+      onClick={(e) => {
+        if (e.target === dialogRef.current && !isSubmitting) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!isSubmitting) onClose();
       }}
       aria-labelledby="hint-modal-title"
     >
       <div className="tc-modal-header">
         <h3 id="hint-modal-title" className="tc-modal-title">
           <div
+            className="tc-modal-title-icon"
             style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '8px',
               background: 'var(--tc-amber-tint)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              border: '1px solid var(--tc-amber-border)',
+              borderColor: 'var(--tc-amber-border)',
               color: 'var(--tc-amber)',
-              boxShadow: 'var(--tc-amber-glow)',
             }}
           >
             <IconLightbulb size={16} />
           </div>
-          <span>Dispatch Tactical Guidance</span>
+          <div>
+            <span>Dispatch Team Guidance</span>
+            {contextLabel && (
+              <div className="tc-modal-subtitle">
+                Triggered from {contextLabel} · delivers to the entire sector
+              </div>
+            )}
+          </div>
         </h3>
         <button
           type="button"
           className="tc-modal-close-btn"
           onClick={onClose}
+          disabled={isSubmitting}
           aria-label="Close dialog"
         >
           ✕
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        {/* Target Squad Selector */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-            Target Incident Squad
-          </label>
+      <form
+        onSubmit={handleSubmit}
+        style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          }}
+        >
+          <label className="tc-section-micro-label">Target Incident Squad</label>
           {targetTeam && (
             <span
               style={{
                 fontSize: '11px',
-                color: targetTeam.outcomeState === 'resolved' ? 'var(--tc-mint)' : 'var(--tc-amber)',
+                color:
+                  targetTeam.outcomeState === 'resolved'
+                    ? 'var(--tc-mint)'
+                    : 'var(--tc-amber)',
                 fontWeight: 700,
                 fontFamily: 'var(--tc-font-mono)',
               }}
             >
-              ● {targetTeam.outcomeState === 'resolved' ? 'RESOLVED' : 'IN PROGRESS'} ({targetTeam.roster?.length || 0} online)
+              ● {targetTeam.outcomeState === 'resolved' ? 'RESOLVED' : 'IN PROGRESS'} ({onlineCount} online)
             </span>
           )}
         </div>
@@ -152,7 +172,9 @@ export function TeacherHintModal({
               <button
                 key={t.teamId}
                 type="button"
-                className={`tc-filter-pill ${isSelected ? 'tc-filter-pill--active' : ''}`}
+                className={`tc-filter-pill ${
+                  isSelected ? 'tc-filter-pill--active' : ''
+                }`}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -164,99 +186,97 @@ export function TeacherHintModal({
                 <span
                   className="tc-pulse-beacon"
                   style={{
-                    background: isResolved ? 'var(--tc-mint)' : 'var(--tc-amber)',
-                    boxShadow: isResolved ? 'var(--tc-mint-glow)' : 'var(--tc-amber-glow)',
+                    background: isSelected
+                      ? isResolved ? '#34d399' : '#fbbf24'
+                      : isResolved ? 'var(--tc-mint)' : 'var(--tc-amber)',
                   }}
                 />
-                <span>{(t.departmentCode || t.teamId).toUpperCase()}</span>
+                <span>{formatDepartmentLabel(t.departmentCode)}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Quick Clue Presets */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-            Tactical Clue Presets
+          <label className="tc-section-micro-label">
+            {activeProblem ? `${activeProblem.title} Clues` : 'Quick Clue Presets'}
           </label>
           <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-            {DEFAULT_HINT_PRESETS.map((preset) => (
+            {presets.map((preset) => (
               <button
                 key={preset.id}
                 type="button"
-                className="tc-btn"
-                onClick={() => handlePresetClick(preset.text)}
+                className="tc-btn tc-btn--hint"
+                onClick={() => setMessage(preset.text)}
                 title={preset.text}
-                style={{
-                  fontSize: '11px',
-                  padding: '4px 10px',
-                  background: 'rgba(255, 255, 255, 0.04)',
-                }}
+                style={{ fontSize: '11px', padding: '4px 10px' }}
               >
-                <span style={{ color: 'var(--tc-amber)', fontWeight: 800 }}>+</span>
+                <span style={{ fontWeight: 800 }}>+</span>
                 <span>{preset.label}</span>
               </button>
             ))}
           </div>
         </div>
 
-        {/* Hint Message Box */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--tc-text-muted)', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-              Guidance Transmission
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+            }}
+          >
+            <label className="tc-section-micro-label" htmlFor="tc-hint-textarea">
+              Guidance Message
             </label>
-            <span style={{ fontSize: '11px', fontFamily: 'var(--tc-font-mono)', color: message.length > 200 ? 'var(--tc-amber)' : 'var(--tc-text-muted)' }}>
+            <span
+              style={{
+                fontSize: '11px',
+                fontFamily: 'var(--tc-font-mono)',
+                color: message.length > 200 ? 'var(--tc-amber)' : 'var(--tc-text-muted)',
+              }}
+            >
               {message.length} chars
             </span>
           </div>
           <textarea
+            id="tc-hint-textarea"
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             placeholder="Type specific clues, file locations, or diagnostic instructions for this team…"
             rows={3}
             required
             autoFocus
-            style={{
-              width: '100%',
-              background: 'var(--tc-glass-surface-inset)',
-              border: '1px solid var(--tc-border)',
-              borderRadius: '8px',
-              color: '#fff',
-              padding: '10px 14px',
-              fontFamily: 'var(--tc-font-sans)',
-              fontSize: '13px',
-              lineHeight: '1.5',
-              outline: 'none',
-              resize: 'none',
-            }}
+            className="tc-textarea"
           />
         </div>
 
-        {/* Live Student-View Preview Card */}
-        <div
-          style={{
-            background: 'rgba(251, 191, 36, 0.06)',
-            border: '1px solid var(--tc-amber-border)',
-            borderRadius: '8px',
-            padding: '10px 14px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '4px',
-          }}
-        >
+        <div className="tc-hint-preview">
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span className="tc-pulse-beacon" style={{ background: 'var(--tc-amber)', boxShadow: 'var(--tc-amber-glow)' }} />
-            <span style={{ color: 'var(--tc-amber)', fontWeight: 800, fontSize: '10.5px', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
-              Student In-Game HUD Preview
+            <span
+              className="tc-pulse-beacon"
+              style={{
+                background: 'var(--tc-amber)',
+                boxShadow: 'var(--tc-amber-glow)',
+              }}
+            />
+            <span
+              style={{
+                color: 'var(--tc-amber)',
+                fontWeight: 800,
+                fontSize: '10.5px',
+                letterSpacing: '0.8px',
+                textTransform: 'uppercase',
+              }}
+            >
+              Student HUD Preview
             </span>
           </div>
-          <div style={{ fontSize: '12px', color: '#f8fafc', lineHeight: '1.4' }}>
-            {message.trim() || 'Type message above or click a preset to preview student alert…'}
+          <div style={{ fontSize: '12px', color: 'var(--tc-navy)', lineHeight: '1.45' }}>
+            {message.trim() || 'Type a message above or pick a clue preset to preview…'}
           </div>
         </div>
 
-        {/* Modal Actions */}
         <div className="tc-modal-actions">
           <button
             type="button"

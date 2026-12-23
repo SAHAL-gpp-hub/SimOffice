@@ -56,13 +56,15 @@ async function initBabylonEngine(): Promise<void> {
         // Cap devicePixelRatio to 1.25 for crisp text/textures with a ~60% reduction in fill-rate pixels
         const targetDpr = Math.min(window.devicePixelRatio || 1, 1.25);
         engine.setHardwareScalingLevel(1 / targetDpr);
-        engine.disableUniformBuffers = true;
         engine.renderEvenInBackground = true;
 
         const scene = new Scene(engine);
         (window as any).__scene = scene;
         scene.clearColor = new Color4(0.08, 0.09, 0.12, 1);
         scene.collisionsEnabled = true;
+        scene.skipPointerMovePicking = true;
+        scene.pointerDownPredicate = () => false;
+        scene.pointerUpPredicate = () => false;
 
         const light = new HemisphericLight("light", new Vector3(0, 1, 0), scene);
         light.intensity = 1.0;
@@ -124,27 +126,34 @@ async function initBabylonEngine(): Promise<void> {
                     controller.applyAppearance(null);
                 }
 
+                controller.setControlsActive(true);
+
                 const joinResult = useShellStore.getState().joinResult;
                 if (joinResult && joinResult.teamId) {
-                    try {
-                        const finalColorScheme = scheme?.hex || appearance.colorScheme;
-                        const { RoomClient } = await import('./network/RoomClient');
-                        const { RemotePlayerInterpolator } = await import('./RemotePlayerInterpolator');
-                        const roomClient = new RoomClient(window.location.hostname === 'localhost' ? 'ws://localhost:3000' : `wss://${window.location.host}`);
-                        const room = await roomClient.joinTeamRoom(joinResult.teamId, joinResult.sessionId, joinResult.token, finalColorScheme);
-                        new RemotePlayerInterpolator(scene, room);
-                        
-                        useShellStore.getState().setRoom(room);
-                        
-                        controller.onNetworkMove = (payload) => {
-                            room.send("move", payload);
-                        };
-                    } catch (e) {
-                        console.error("Failed to connect to multiplayer room", e);
-                    }
-                }
+                    const finalColorScheme = scheme?.hex || appearance.colorScheme;
+                    void (async () => {
+                        try {
+                            const { RoomClient } = await import('./network/RoomClient');
+                            const { RemotePlayerInterpolator } = await import('./RemotePlayerInterpolator');
+                            const wsUrl =
+                                import.meta.env.VITE_WS_URL ||
+                                (window.location.hostname === 'localhost'
+                                    ? 'ws://localhost:3000'
+                                    : `wss://${window.location.host}`);
+                            const roomClient = new RoomClient(wsUrl);
+                            const room = await roomClient.joinTeamRoom(joinResult.teamId!, joinResult.sessionId, joinResult.token, finalColorScheme);
+                            new RemotePlayerInterpolator(scene, room);
 
-                controller.setControlsActive(true);
+                            useShellStore.getState().setRoom(room);
+
+                            controller.onNetworkMove = (payload) => {
+                                room.send("move", payload);
+                            };
+                        } catch (e) {
+                            console.warn("Multiplayer room unavailable (single-player simulation active):", e);
+                        }
+                    })();
+                }
             }
         );
 

@@ -2,30 +2,52 @@
  * Root React component for the Shell layer (TDD §9).
  *
  * Mounts over the Babylon.js canvas. Routes between the pre-game screens
- * (Join, Character Creation) based on the Zustand store. Once the state
- * transitions to 'in-world', the shell unmounts its UI completely, leaving
- * only the 3D scene and the workstation overlay (SCR-14).
- *
- * WorkstationOverlay is ALWAYS MOUNTED (never unmounts) so editor state
- * persists across React re-renders during a session. It is visually hidden
- * via display:none when workstation.isOpen is false.
+ * (Join, Character Creation) based on the Zustand store.
+ * Post-login views (WorkstationOverlay, TeacherDashboard, DebriefScreen,
+ * ChatPanel, TacticalHintToast) are lazy-loaded so the initial JoinScreen
+ * bundle stays minimal.
  */
 
+import { lazy, Suspense, useEffect } from 'react';
 import { useShellStore } from './store';
 import { JoinScreen } from './JoinScreen';
-import { WorkstationOverlay } from './WorkstationOverlay';
-import { ChatPanel } from './ChatPanel';
-import { TacticalHintToast } from './TacticalHintToast';
-import { TeacherDashboard } from './TeacherDashboard';
-import { DebriefScreen } from './DebriefScreen';
-// MissionHudBanner removed per user request (incident report now displayed on the 3D wall monitor)
+
+const WorkstationOverlay = lazy(() =>
+  import('./WorkstationOverlay').then((m) => ({ default: m.WorkstationOverlay })),
+);
+const ChatPanel = lazy(() =>
+  import('./ChatPanel').then((m) => ({ default: m.ChatPanel })),
+);
+const TacticalHintToast = lazy(() =>
+  import('./TacticalHintToast').then((m) => ({ default: m.TacticalHintToast })),
+);
+const TeacherDashboard = lazy(() =>
+  import('./TeacherDashboard').then((m) => ({ default: m.TeacherDashboard })),
+);
+const DebriefScreen = lazy(() =>
+  import('./DebriefScreen').then((m) => ({ default: m.DebriefScreen })),
+);
 
 export function Shell() {
   const screen = useShellStore((state) => state.screen);
 
+  // Warm Neon Postgres & backend serverless function while active tab is open (every 2 min)
+  useEffect(() => {
+    const pingHealth = () => {
+      if (document.visibilityState === 'hidden') return;
+      fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    };
+    const warmupTimer = window.setTimeout(pingHealth, 2500);
+    const intervalId = window.setInterval(pingHealth, 120_000);
+    return () => {
+      window.clearTimeout(warmupTimer);
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
   return (
-    <>
-      {/* Join Screen: Loaded immediately with zero bundle delay */}
+    <Suspense fallback={null}>
+      {/* Join Screen: Loaded immediately with zero lazy-chunk delay */}
       {screen === 'join' && (
         <div className="shell-container shell-container--cinematic">
           <JoinScreen />
@@ -47,9 +69,6 @@ export function Shell() {
         </div>
       )}
 
-      {/* In-World Mission Tracker HUD removed from 2D screen per user request (now displayed on 3D wall monitor) */}
-      {/* {screen === 'in-world' && <MissionHudBanner />} */}
-
       {/* SCR-14: always mounted while in-world, shown when workstation is open */}
       {screen === 'in-world' && <WorkstationOverlay />}
 
@@ -58,6 +77,6 @@ export function Shell() {
 
       {/* SCR-12: Chat Panel */}
       {screen === 'in-world' && <ChatPanel />}
-    </>
+    </Suspense>
   );
 }

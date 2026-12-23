@@ -36,6 +36,9 @@ import {
   Texture,
   AbstractMesh,
   RenderTargetTexture,
+  Mesh,
+  InstancedMesh,
+  Light,
 } from '@babylonjs/core';
 import type { AssetContainer, Node } from '@babylonjs/core';
 import '@babylonjs/loaders';
@@ -59,6 +62,8 @@ export interface InteractionTrigger {
 export interface Environment {
   triggers: InteractionTrigger[];
   elevatorManager?: ElevatorManager;
+  setActiveFloor?: (floor: 1 | 2) => void;
+  ensureFloor2Ready?: () => Promise<void>;
 }
 
 export type Z1Asset =
@@ -117,7 +122,25 @@ const CAPSULE_HALF_HEIGHT = 0.9;
 /** Player spawn — inside Zone 1, eastern third of room, facing east toward reception */
 export const SPAWN_POSITION = new Vector3(24.0, CAPSULE_HALF_HEIGHT + 0.2, 0);
 
-// ── Asset loading & mesh helper utilities ─────────────────────────────────────
+// ── Asset loading, caching & mesh helper utilities ───────────────────────────
+
+const solidMatCache = new WeakMap<Scene, Map<string, StandardMaterial>>();
+const invisMatCache = new WeakMap<Scene, StandardMaterial>();
+const dynTexCache = new WeakMap<Scene, Map<string, DynamicTexture>>();
+
+function getCachedDynTex(scene: Scene, key: string, factory: () => DynamicTexture): DynamicTexture {
+  let map = dynTexCache.get(scene);
+  if (!map) {
+    map = new Map();
+    dynTexCache.set(scene, map);
+  }
+  let tex = map.get(key);
+  if (!tex) {
+    tex = factory();
+    map.set(key, tex);
+  }
+  return tex;
+}
 
 async function loadAsset(scene: Scene, file: string): Promise<AssetContainer> {
   return SceneLoader.LoadAssetContainerAsync('/assets/office/', file, scene);
@@ -129,16 +152,29 @@ export function solidMat(
   specularPower = 24,
   specularColor = new Color3(0.08, 0.08, 0.08),
 ): StandardMaterial {
+  let map = solidMatCache.get(scene);
+  if (!map) {
+    map = new Map();
+    solidMatCache.set(scene, map);
+  }
+  const key = `${r.toFixed(3)},${g.toFixed(3)},${b.toFixed(3)},${specularPower},${specularColor.r.toFixed(3)},${specularColor.g.toFixed(3)},${specularColor.b.toFixed(3)}`;
+  const existing = map.get(key);
+  if (existing) return existing;
+
   const m = new StandardMaterial(name, scene);
   m.diffuseColor = new Color3(r, g, b);
   m.specularColor = specularColor;
   m.specularPower = specularPower;
+  map.set(key, m);
   return m;
 }
 
 export function invisMat(scene: Scene, name: string): StandardMaterial {
+  let existing = invisMatCache.get(scene);
+  if (existing) return existing;
   const m = new StandardMaterial(name, scene);
   m.alpha = 0;
+  invisMatCache.set(scene, m);
   return m;
 }
 
@@ -155,6 +191,9 @@ export function mkBox(
   mesh.material        = mat;
   mesh.checkCollisions = collide;
   mesh.isPickable      = false;
+  if (mat.alpha === 0) {
+    mesh.isVisible = false;
+  }
   mesh.freezeWorldMatrix();
   mesh.doNotSyncBoundingInfo = true;
   mesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
@@ -175,6 +214,9 @@ export function mkDisc(
   mesh.material = mat;
   mesh.checkCollisions = collide;
   mesh.isPickable = false;
+  if (mat.alpha === 0) {
+    mesh.isVisible = false;
+  }
   mesh.freezeWorldMatrix();
   mesh.doNotSyncBoundingInfo = true;
   mesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
@@ -213,8 +255,10 @@ function instantiateAnchored(
   tag: string,
   suffix: string | number,
 ): TransformNode {
-  // Share materials across instances (do NOT clone materials to save VRAM and draw calls)
-  const entries = container.instantiateModelsToScene((n) => `${n}_${tag}_${suffix}`, false);
+  // Share materials AND geometries across repeats via hardware instancing
+  const entries = container.instantiateModelsToScene((n) => `${n}_${tag}_${suffix}`, false, {
+    doNotInstantiate: false,
+  });
   const offset  = computeAnchorOffset(entries);
 
   const outer = new TransformNode(`${tag}_${suffix}`, scene);
@@ -235,24 +279,55 @@ function instantiateAnchored(
     tag === 'minimalistDesk' ||
     tag === 'modernChair';
 
+  parent.computeWorldMatrix(true);
+  outer.computeWorldMatrix(true);
+  inner.computeWorldMatrix(true);
+
+  let minX = Number.POSITIVE_INFINITY, maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY, maxZ = Number.NEGATIVE_INFINITY;
+
   for (const root of entries.rootNodes) {
     (root as Node).parent = inner;
+    (root as any).computeWorldMatrix?.(true);
     if (typeof (root as any).getChildMeshes === 'function') {
       for (const m of (root as any).getChildMeshes(false)) {
         m.isPickable = false;
+        m.checkCollisions = false; // Handled by single low-poly AABB proxy below
         m.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
-        if (isSolidObstacle) {
-          m.checkCollisions = true;
-        } else {
-          m.checkCollisions = false;
-        }
-        // Micro-props distance culling (skip rendering beyond 22 meters)
         if (tag === 'macbook' || tag === 'computerKeyboard' || tag === 'computerMouse') {
           m.maxDistance = 22.0;
         }
+        m.computeWorldMatrix(true);
+        if (isSolidObstacle && typeof m.getBoundingInfo === 'function') {
+          const b = m.getBoundingInfo().boundingBox;
+          if (b.minimumWorld.x < minX) minX = b.minimumWorld.x;
+          if (b.maximumWorld.x > maxX) maxX = b.maximumWorld.x;
+          if (b.minimumWorld.y < minY) minY = b.minimumWorld.y;
+          if (b.maximumWorld.y > maxY) maxY = b.maximumWorld.y;
+          if (b.minimumWorld.z < minZ) minZ = b.minimumWorld.z;
+          if (b.maximumWorld.z > maxZ) maxZ = b.maximumWorld.z;
+        }
+        m.freezeWorldMatrix();
+        m.doNotSyncBoundingInfo = true;
       }
     }
   }
+
+  if (isSolidObstacle && Number.isFinite(minX)) {
+    const w = Math.max(0.15, maxX - minX);
+    const h = Math.max(0.15, maxY - minY);
+    const d = Math.max(0.15, maxZ - minZ);
+    const col = MeshBuilder.CreateBox(`${tag}_${suffix}_col`, { width: w, height: h, depth: d }, scene);
+    col.position.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+    col.isVisible = false;
+    col.isPickable = false;
+    col.checkCollisions = true;
+    col.freezeWorldMatrix();
+    col.doNotSyncBoundingInfo = true;
+    col.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+  }
+
   return outer;
 }
 
@@ -263,186 +338,192 @@ function instantiateAnchored(
  * Warm natural stone base with realistic grout joints, subtle edge bevels, and micro-mineral flecks.
  */
 export function createLimestoneFloorTexture(scene: Scene): DynamicTexture {
-  const size = 1024;
-  const tex = new DynamicTexture('limestoneFloorTex', { width: size, height: size }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'limestoneFloorTex', () => {
+    const size = 512;
+    const tex = new DynamicTexture('limestoneFloorTex', { width: size, height: size }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Base warm limestone stone
-  ctx.fillStyle = '#E8E1D5';
-  ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#E8E1D5';
+    ctx.fillRect(0, 0, size, size);
 
-  // Micro stone flecks and organic mineral mottling
-  const imgData = ctx.getImageData(0, 0, size, size);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const grain = (Math.random() - 0.5) * 16;
-    d[i]     = Math.min(255, Math.max(0, d[i] + grain));
-    d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain * 0.92));
-    d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain * 0.82));
-  }
-  ctx.putImageData(imgData, 0, 0);
-
-  // Architectural stone tile grid (256px = 1.0 m stone slabs)
-  const tileSize = 256;
-  for (let y = 0; y < size; y += tileSize) {
-    for (let x = 0; x < size; x += tileSize) {
-      // Subtle stone slab tonal variation
-      const tint = ((x * 17 + y * 31) % 5 - 2) * 2;
-      ctx.fillStyle = tint > 0 ? `rgba(255, 255, 255, ${tint * 0.015})` : `rgba(0, 0, 0, ${-tint * 0.015})`;
-      ctx.fillRect(x + 2, y + 2, tileSize - 4, tileSize - 4);
-
-      // 3D Bevel highlight on top & left
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.40)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x + 2, y + tileSize - 3);
-      ctx.lineTo(x + 2, y + 2);
-      ctx.lineTo(x + tileSize - 3, y + 2);
-      ctx.stroke();
-
-      // Grout shadow on bottom & right
-      ctx.strokeStyle = 'rgba(95, 85, 75, 0.55)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x + tileSize - 2, y + 2);
-      ctx.lineTo(x + tileSize - 2, y + tileSize - 2);
-      ctx.lineTo(x + 2, y + tileSize - 2);
-      ctx.stroke();
+    const imgData = ctx.getImageData(0, 0, size, size);
+    const d = imgData.data;
+    let seed = 0x9e3779b9;
+    for (let i = 0; i < d.length; i += 4) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      const grain = (((seed & 0xff) / 255) - 0.5) * 16;
+      d[i]     = Math.min(255, Math.max(0, d[i] + grain));
+      d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain * 0.92));
+      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain * 0.82));
     }
-  }
+    ctx.putImageData(imgData, 0, 0);
 
-  // Dark architectural recessed grout lines
-  ctx.strokeStyle = 'rgba(105, 96, 84, 0.85)';
-  ctx.lineWidth = 3.5;
-  for (let i = 0; i <= size; i += tileSize) {
-    ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, size); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(size, i); ctx.stroke();
-  }
+    const tileSize = 128;
+    for (let y = 0; y < size; y += tileSize) {
+      for (let x = 0; x < size; x += tileSize) {
+        const tint = ((x * 17 + y * 31) % 5 - 2) * 2;
+        ctx.fillStyle = tint > 0 ? `rgba(255, 255, 255, ${tint * 0.015})` : `rgba(0, 0, 0, ${-tint * 0.015})`;
+        ctx.fillRect(x + 1, y + 1, tileSize - 2, tileSize - 2);
 
-  tex.update();
-  return tex;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.40)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x + 1, y + tileSize - 2);
+        ctx.lineTo(x + 1, y + 1);
+        ctx.lineTo(x + tileSize - 2, y + 1);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(95, 85, 75, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x + tileSize - 1, y + 1);
+        ctx.lineTo(x + tileSize - 1, y + tileSize - 1);
+        ctx.lineTo(x + 1, y + tileSize - 1);
+        ctx.stroke();
+      }
+    }
+
+    ctx.strokeStyle = 'rgba(105, 96, 84, 0.85)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i <= size; i += tileSize) {
+      ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, size); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(size, i); ctx.stroke();
+    }
+
+    tex.update();
+    return tex;
+  });
 }
 
 /**
  * Natural American Walnut architectural wood slat texture with realistic multi-stop grain.
  */
 export function createWalnutSlatTexture(scene: Scene): DynamicTexture {
-  const size = 512;
-  const tex = new DynamicTexture('walnutSlatTex', { width: size, height: size }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'walnutSlatTex', () => {
+    const size = 512;
+    const tex = new DynamicTexture('walnutSlatTex', { width: size, height: size }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Dark rich walnut base
-  ctx.fillStyle = '#3E2419';
-  ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#3E2419';
+    ctx.fillRect(0, 0, size, size);
 
-  // Vertical wood slat panels with dark recessed reveal shadows
-  const slatWidth = 32;
-  const gapWidth = 6;
-  const total = slatWidth + gapWidth;
+    const slatWidth = 54;
+    const gapWidth = 10;
+    const total = slatWidth + gapWidth;
 
-  for (let x = 0; x < size; x += total) {
-    // Slat face gradient (curved 3D architectural lighting)
-    const slatGrad = ctx.createLinearGradient(x, 0, x + slatWidth, 0);
-    slatGrad.addColorStop(0, '#5C3827');
-    slatGrad.addColorStop(0.25, '#6D4431');
-    slatGrad.addColorStop(0.85, '#563526');
-    slatGrad.addColorStop(1, '#3A2016');
-    ctx.fillStyle = slatGrad;
-    ctx.fillRect(x, 0, slatWidth, size);
+    for (let x = 0; x < size; x += total) {
+      const slatGrad = ctx.createLinearGradient(x, 0, x + slatWidth, 0);
+      slatGrad.addColorStop(0, '#5A3A2B');
+      slatGrad.addColorStop(0.3, '#6B4634');
+      slatGrad.addColorStop(0.85, '#543527');
+      slatGrad.addColorStop(1, '#432A1F');
+      ctx.fillStyle = slatGrad;
+      ctx.fillRect(x, 0, slatWidth, size);
 
-    // Subtle natural wood grain streaks
-    ctx.fillStyle = 'rgba(35, 18, 12, 0.30)';
-    for (let gx = x + 4; gx < x + slatWidth; gx += 7) {
-      ctx.fillRect(gx, 0, 1.5, size);
+      ctx.fillStyle = 'rgba(40, 24, 16, 0.14)';
+      for (let gx = x + 10; gx < x + slatWidth - 6; gx += 14) {
+        ctx.fillRect(gx, 0, 2, size);
+      }
+
+      ctx.fillStyle = '#2B1B14';
+      ctx.fillRect(x + slatWidth, 0, gapWidth, size);
     }
 
-    // Shadow in recess reveal
-    ctx.fillStyle = '#160B08';
-    ctx.fillRect(x + slatWidth, 0, gapWidth, size);
-  }
-
-  tex.update();
-  return tex;
+    tex.anisotropicFilteringLevel = 8;
+    tex.update();
+    return tex;
+  });
 }
 
 /**
  * Architectural acoustic fluted felt panel texture (warm neutral charcoal / slate).
  */
 export function createAcousticFeltTexture(scene: Scene): DynamicTexture {
-  const size = 512;
-  const tex = new DynamicTexture('acousticFeltTex', { width: size, height: size }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'acousticFeltTex', () => {
+    const size = 512;
+    const tex = new DynamicTexture('acousticFeltTex', { width: size, height: size }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  ctx.fillStyle = '#24272A';
-  ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#24272A';
+    ctx.fillRect(0, 0, size, size);
 
-  const fluteW = 24;
-  for (let x = 0; x < size; x += fluteW) {
-    const grad = ctx.createLinearGradient(x, 0, x + fluteW, 0);
-    grad.addColorStop(0, '#383D42');
-    grad.addColorStop(0.5, '#484D53');
-    grad.addColorStop(1, '#1A1C1E');
-    ctx.fillStyle = grad;
-    ctx.fillRect(x, 0, fluteW - 3, size);
+    const fluteW = 24;
+    for (let x = 0; x < size; x += fluteW) {
+      const grad = ctx.createLinearGradient(x, 0, x + fluteW, 0);
+      grad.addColorStop(0, '#383D42');
+      grad.addColorStop(0.5, '#484D53');
+      grad.addColorStop(1, '#1A1C1E');
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, 0, fluteW - 3, size);
 
-    // Shadow seam
-    ctx.fillStyle = '#101213';
-    ctx.fillRect(x + fluteW - 3, 0, 3, size);
-  }
+      ctx.fillStyle = '#101213';
+      ctx.fillRect(x + fluteW - 3, 0, 3, size);
+    }
 
-  tex.update();
-  return tex;
+    tex.update();
+    return tex;
+  });
 }
 
 /**
  * Premium woven wool boucle rug texture with warm oat center and tailored charcoal border.
  */
 export function createWovenRugTexture(scene: Scene, isRound = false): DynamicTexture {
-  const size = 512;
-  const tex = new DynamicTexture(`rugTex_${isRound ? 'round' : 'rect'}`, { width: size, height: size }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const key = `rugTex_${isRound ? 'round' : 'rect'}`;
+  return getCachedDynTex(scene, key, () => {
+    const size = 512;
+    const tex = new DynamicTexture(key, { width: size, height: size }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  if (isRound) {
-    // Charcoal outer boundary
-    ctx.fillStyle = '#2D3136';
-    ctx.beginPath();
-    ctx.arc(256, 256, 252, 0, Math.PI * 2);
-    ctx.fill();
+    if (isRound) {
+      ctx.fillStyle = '#3A4048';
+      ctx.beginPath();
+      ctx.arc(256, 256, 252, 0, Math.PI * 2);
+      ctx.fill();
 
-    // Warm oatmeal woven center
-    ctx.fillStyle = '#EDE7DF';
-    ctx.beginPath();
-    ctx.arc(256, 256, 215, 0, Math.PI * 2);
-    ctx.fill();
+      ctx.fillStyle = '#B8AFA2';
+      ctx.beginPath();
+      ctx.arc(256, 256, 214, 0, Math.PI * 2);
+      ctx.fill();
 
-    // Inner slate accent ring
-    ctx.strokeStyle = '#64707D';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(256, 256, 215, 0, Math.PI * 2);
-    ctx.stroke();
-  } else {
-    // Rectangular wool rug: Charcoal border + Warm Oat center
-    ctx.fillStyle = '#2D3136';
-    ctx.fillRect(0, 0, size, size);
+      ctx.strokeStyle = '#6C655D';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(256, 256, 214, 0, Math.PI * 2);
+      ctx.stroke();
 
-    ctx.fillStyle = '#EDE7DF';
-    ctx.fillRect(36, 36, size - 72, size - 72);
+      // Subtle concentric woven texture inside circular rug
+      ctx.strokeStyle = 'rgba(58, 50, 42, 0.08)';
+      ctx.lineWidth = 3;
+      for (let r = 24; r < 210; r += 16) {
+        ctx.beginPath();
+        ctx.arc(256, 256, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillStyle = '#3A4048';
+      ctx.fillRect(0, 0, size, size);
 
-    ctx.strokeStyle = '#64707D';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(36, 36, size - 72, size - 72);
-  }
+      ctx.fillStyle = '#B8AFA2';
+      ctx.fillRect(36, 36, size - 72, size - 72);
 
-  // Micro-weave herringbone grain
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.04)';
-  for (let i = 40; i < size - 40; i += 6) {
-    ctx.fillRect(i, 40, 2, size - 80);
-    ctx.fillRect(40, i, size - 80, 2);
-  }
+      ctx.strokeStyle = '#6C655D';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(36, 36, size - 72, size - 72);
+    }
 
-  tex.update();
-  return tex;
+    ctx.fillStyle = 'rgba(50, 42, 34, 0.065)';
+    for (let i = 42; i < size - 42; i += 8) {
+      ctx.fillRect(i, 40, 2, size - 80);
+      ctx.fillRect(40, i, size - 80, 2);
+    }
+
+    tex.anisotropicFilteringLevel = 8;
+    tex.update();
+    return tex;
+  });
 }
 
 /**
@@ -509,42 +590,44 @@ export function createAbstractArtTexture(scene: Scene, variant: number): Dynamic
  * Refined medium slate tone with subtle anti-static floor grid and crisp architectural joints.
  */
 export function createTechBasaltFloorTexture(scene: Scene): DynamicTexture {
-  const size = 1024;
-  const tex = new DynamicTexture('techBasaltFloorTex', { width: size, height: size }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'techBasaltFloorTex', () => {
+    const size = 512;
+    const tex = new DynamicTexture('techBasaltFloorTex', { width: size, height: size }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Medium mineral slate base (bright, clean, architectural tone)
-  ctx.fillStyle = '#383D48';
-  ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#383D48';
+    ctx.fillRect(0, 0, size, size);
 
-  // Micro-mineral texture flecks
-  const imgData = ctx.getImageData(0, 0, size, size);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const grain = (Math.random() - 0.5) * 14;
-    d[i]     = Math.min(255, Math.max(0, d[i] + grain));
-    d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain * 1.04));
-    d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain * 1.10));
-  }
-  ctx.putImageData(imgData, 0, 0);
+    const imgData = ctx.getImageData(0, 0, size, size);
+    const d = imgData.data;
+    let seed = 0x517cc1b7;
+    for (let i = 0; i < d.length; i += 4) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      const grain = (((seed & 0xff) / 255) - 0.5) * 14;
+      d[i]     = Math.min(255, Math.max(0, d[i] + grain));
+      d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain * 1.04));
+      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain * 1.10));
+    }
+    ctx.putImageData(imgData, 0, 0);
 
-  // 1.0m tile grid (256px) with clean recessed architectural joints
-  ctx.strokeStyle = '#282C35';
-  ctx.lineWidth = 3;
-  for (let p = 0; p <= size; p += 256) {
-    ctx.beginPath();
-    ctx.moveTo(p, 0); ctx.lineTo(p, size); ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, p); ctx.lineTo(size, p); ctx.stroke();
-  }
+    ctx.strokeStyle = '#282C35';
+    ctx.lineWidth = 2;
+    for (let p = 0; p <= size; p += 128) {
+      ctx.beginPath();
+      ctx.moveTo(p, 0); ctx.lineTo(p, size); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, p); ctx.lineTo(size, p); ctx.stroke();
+    }
 
-  // Subtle inset high-tech floor marker accents
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.20)';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(32, 32, size - 64, size - 64);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.20)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(16, 16, size - 32, size - 32);
 
-  tex.update();
-  return tex;
+    tex.update();
+    return tex;
+  });
 }
 
 /**
@@ -552,10 +635,11 @@ export function createTechBasaltFloorTexture(scene: Scene): DynamicTexture {
  * Inspired by custom enthusiast keyboards (Keychron Q1 / NuPhy) with cyan Esc and amber Enter.
  */
 export function createMechanicalKeyboardTexture(scene: Scene): DynamicTexture {
-  const w = 1024;
-  const h = 512;
-  const tex = new DynamicTexture('mechKbTex', { width: w, height: h }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'mechKbTex', () => {
+    const w = 1024;
+    const h = 512;
+    const tex = new DynamicTexture('mechKbTex', { width: w, height: h }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
   // Space gray CNC aluminum base chassis
   ctx.fillStyle = '#1A1E26';
@@ -646,45 +730,48 @@ export function createMechanicalKeyboardTexture(scene: Scene): DynamicTexture {
 
   tex.update();
   return tex;
+  });
 }
 
 /**
  * Charcoal leather / felt desk mat texture with stitched border and lab typography.
  */
 export function createDeskPadTexture(scene: Scene): DynamicTexture {
-  const w = 512;
-  const h = 256;
-  const tex = new DynamicTexture('deskPadTex', { width: w, height: h }, scene, false);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  return getCachedDynTex(scene, 'deskPadTex', () => {
+    const w = 512;
+    const h = 256;
+    const tex = new DynamicTexture('deskPadTex', { width: w, height: h }, scene, false);
+    const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Charcoal felt / leather base
-  ctx.fillStyle = '#181B22';
-  ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#181B22';
+    ctx.fillRect(0, 0, w, h);
 
-  // Micro-leather grain
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const grain = (Math.random() - 0.5) * 8;
-    d[i]     = Math.min(255, Math.max(0, d[i] + grain));
-    d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain));
-    d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain));
-  }
-  ctx.putImageData(imgData, 0, 0);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    let seed = 0x243f6a88;
+    for (let i = 0; i < d.length; i += 4) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      const grain = (((seed & 0xff) / 255) - 0.5) * 8;
+      d[i]     = Math.min(255, Math.max(0, d[i] + grain));
+      d[i + 1] = Math.min(255, Math.max(0, d[i + 1] + grain));
+      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + grain));
+    }
+    ctx.putImageData(imgData, 0, 0);
 
-  // Perimeter stitched border
-  ctx.strokeStyle = '#2F3542';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(10, 10, w - 20, h - 20);
+    ctx.strokeStyle = '#2F3542';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(10, 10, w - 20, h - 20);
 
-  // Corner brand deboss
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
-  ctx.font = 'bold 11px monospace';
-  ctx.textAlign = 'right';
-  ctx.fillText('SIMOFFICE // DEV-MAT 80', w - 20, h - 18);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.font = 'bold 11px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('SIMOFFICE // DEV-MAT 80', w - 20, h - 18);
 
-  tex.update();
-  return tex;
+    tex.update();
+    return tex;
+  });
 }
 
 /**
@@ -696,40 +783,38 @@ export function createBlondeOakSlatTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('blondeOakSlatTex', { width: size, height: size }, scene, false);
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Deep acoustic felt backing
-  ctx.fillStyle = '#16181D';
+  // Warm toned oak backing (reduces harsh high-contrast moiré striping at distance)
+  ctx.fillStyle = '#6D5B49';
   ctx.fillRect(0, 0, size, size);
 
-  // Blonde Oak slats (32px wide slats with 16px felt gap = 48px repeat)
-  const slatW = 32;
-  const gapW = 16;
+  // Wider Blonde Oak slats (52px wide slats with 12px muted backing = 64px repeat, 8 slats/tile)
+  const slatW = 52;
+  const gapW = 12;
   const pitch = slatW + gapW;
 
-  for (let x = 8; x < size; x += pitch) {
-    // Slat base blonde oak gradient
+  for (let x = 0; x < size; x += pitch) {
     const oakGrad = ctx.createLinearGradient(x, 0, x + slatW, 0);
-    oakGrad.addColorStop(0, '#D4BFA4');
-    oakGrad.addColorStop(0.3, '#E2D0BA');
-    oakGrad.addColorStop(0.7, '#DFCDAF');
-    oakGrad.addColorStop(1, '#C9B194');
+    oakGrad.addColorStop(0, '#B9A389');
+    oakGrad.addColorStop(0.3, '#C9B499');
+    oakGrad.addColorStop(0.7, '#C4AE92');
+    oakGrad.addColorStop(1, '#AE977D');
     ctx.fillStyle = oakGrad;
     ctx.fillRect(x, 0, slatW, size);
 
-    // Edge bevels & drop shadows
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+    // Gentle edge bevels without harsh black/white contrast
+    ctx.fillStyle = 'rgba(40, 30, 20, 0.14)';
     ctx.fillRect(x + slatW - 2, 0, 2, size);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.fillStyle = 'rgba(255, 248, 236, 0.12)';
     ctx.fillRect(x, 0, 2, size);
 
-    // Subtle natural woodgrain fibers
-    ctx.fillStyle = 'rgba(120, 85, 45, 0.08)';
-    for (let y = 0; y < size; y += 4) {
-      if (Math.sin(x * 11 + y * 7) > 0.3) {
-        ctx.fillRect(x + 3, y, slatW - 6, 2);
-      }
+    // Subtle natural vertical woodgrain tone
+    ctx.fillStyle = 'rgba(95, 70, 42, 0.06)';
+    for (let gx = x + 10; gx < x + slatW - 8; gx += 12) {
+      ctx.fillRect(gx, 0, 2, size);
     }
   }
 
+  tex.anisotropicFilteringLevel = 8;
   tex.update();
   return tex;
 }
@@ -3011,10 +3096,19 @@ export function mkArtworkPanel(
 /**
  * Recessed Ceiling Downlight Can Trim with Frosted Lens.
  */
+const downlightLensCache = new WeakMap<Scene, StandardMaterial>();
+
 export function mkDownlightFixture(scene: Scene, name: string, px: number, py: number, pz: number): void {
-  const bezelMat = solidMat(scene, `${name}_bezelMat`, 0.16, 0.16, 0.18, 40);
-  const lensMat  = solidMat(scene, `${name}_lensMat`, 0.98, 0.96, 0.90, 8);
-  lensMat.emissiveColor = new Color3(0.92, 0.88, 0.80);
+  const bezelMat = solidMat(scene, 'dl_shared_bezelMat', 0.16, 0.16, 0.18, 40);
+  let lensMat = downlightLensCache.get(scene);
+  if (!lensMat) {
+    lensMat = new StandardMaterial('dl_shared_lensMat', scene);
+    lensMat.diffuseColor = new Color3(0.98, 0.96, 0.90);
+    lensMat.specularColor = new Color3(0.08, 0.08, 0.08);
+    lensMat.specularPower = 8;
+    lensMat.emissiveColor = new Color3(0.92, 0.88, 0.80);
+    downlightLensCache.set(scene, lensMat);
+  }
 
   // Outer bezel ring
   const bezel = MeshBuilder.CreateCylinder(`${name}_bezel`, { diameter: 0.22, height: 0.02, tessellation: 12 }, scene);
@@ -3022,6 +3116,8 @@ export function mkDownlightFixture(scene: Scene, name: string, px: number, py: n
   bezel.material = bezelMat;
   bezel.isPickable = false;
   bezel.freezeWorldMatrix();
+  bezel.doNotSyncBoundingInfo = true;
+  bezel.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
 
   // Frosted center lens
   const lens = MeshBuilder.CreateCylinder(`${name}_lens`, { diameter: 0.15, height: 0.022, tessellation: 12 }, scene);
@@ -3029,6 +3125,113 @@ export function mkDownlightFixture(scene: Scene, name: string, px: number, py: n
   lens.material = lensMat;
   lens.isPickable = false;
   lens.freezeWorldMatrix();
+  lens.doNotSyncBoundingInfo = true;
+  lens.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+}
+
+/**
+ * Merges static single-submesh primitives sharing identical (material, checkCollisions, receiveShadows)
+ * into single draw-call batches, and merges invisible collision boxes into a single collider mesh.
+ */
+function batchStaticFloorMeshes(
+  meshes: AbstractMesh[],
+  excluded: Set<AbstractMesh>,
+  prefix: string,
+): AbstractMesh[] {
+  const visibleGroups = new Map<string, Mesh[]>();
+  const hiddenColliders: Mesh[] = [];
+  const kept: AbstractMesh[] = [];
+
+  for (const m of meshes) {
+    if (m.isDisposed()) continue;
+    if (
+      excluded.has(m) ||
+      m instanceof InstancedMesh ||
+      m.getClassName() !== 'Mesh' ||
+      m.skeleton ||
+      m.getTotalVertices() === 0 ||
+      !m.subMeshes ||
+      m.subMeshes.length !== 1 ||
+      (m as Mesh).hasInstances
+    ) {
+      kept.push(m);
+      continue;
+    }
+
+    const mesh = m as Mesh;
+    if (!mesh.isVisible) {
+      if (mesh.checkCollisions) {
+        hiddenColliders.push(mesh);
+      } else {
+        kept.push(mesh);
+      }
+      continue;
+    }
+
+    if (!mesh.material) {
+      kept.push(mesh);
+      continue;
+    }
+
+    const key = `${mesh.material.uniqueId}_${mesh.checkCollisions ? 1 : 0}_${mesh.receiveShadows ? 1 : 0}`;
+    let group = visibleGroups.get(key);
+    if (!group) {
+      group = [];
+      visibleGroups.set(key, group);
+    }
+    group.push(mesh);
+  }
+
+  let batchIdx = 0;
+  for (const group of visibleGroups.values()) {
+    if (group.length <= 1) {
+      kept.push(group[0]);
+      continue;
+    }
+    const sample = group[0];
+    const mat = sample.material;
+    const collide = sample.checkCollisions;
+    const recvShadows = sample.receiveShadows;
+    for (const m of group) {
+      m.computeWorldMatrix(true);
+      if (m.parent) m.setParent(null);
+    }
+    const merged = Mesh.MergeMeshes(group, true, true, undefined, false, false);
+    if (merged) {
+      merged.name = `${prefix}_batch_${batchIdx++}`;
+      merged.material = mat;
+      merged.checkCollisions = collide;
+      merged.receiveShadows = recvShadows;
+      merged.isPickable = false;
+      merged.freezeWorldMatrix();
+      merged.doNotSyncBoundingInfo = true;
+      merged.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+      kept.push(merged);
+    }
+  }
+
+  if (hiddenColliders.length > 1) {
+    for (const m of hiddenColliders) {
+      m.computeWorldMatrix(true);
+      if (m.parent) m.setParent(null);
+      m.isVisible = true; // Temporarily visible so MergeMeshes accepts geometry
+    }
+    const mergedCol = Mesh.MergeMeshes(hiddenColliders, true, true, undefined, false, false);
+    if (mergedCol) {
+      mergedCol.name = `${prefix}_colliders`;
+      mergedCol.isVisible = false;
+      mergedCol.isPickable = false;
+      mergedCol.checkCollisions = true;
+      mergedCol.freezeWorldMatrix();
+      mergedCol.doNotSyncBoundingInfo = true;
+      mergedCol.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+      kept.push(mergedCol);
+    }
+  } else if (hiddenColliders.length === 1) {
+    kept.push(hiddenColliders[0]);
+  }
+
+  return kept;
 }
 
 // ── Main Scene Construction ───────────────────────────────────────────────────
@@ -3335,19 +3538,28 @@ export async function buildScene(scene: Scene): Promise<Environment> {
   mkBox(scene, 'efR',   EF_T, ELEV_H, EF_T, Z1_X1, ELEV_H / 2,  ELEV_W / 2, efMat, false);
   mkBox(scene, 'efTop', EF_T, EF_T, ELEV_W + EF_T * 2, Z1_X1, ELEV_H + EF_T / 2, 0, efMat, false);
 
-  const elevDoorMat = solidMat(scene, 'elevDoorMat', 0.56, 0.54, 0.52, 32);
+  const elevDoorMat = solidMat(scene, 'elevDoorMat', 0.52, 0.53, 0.56, 48);
   const DOOR_PANEL_W = ELEV_W / 2 - 0.015;
-  const elevL = mkBox(scene, 'elevL', 0.04, ELEV_H, DOOR_PANEL_W, Z1_X1 + 0.02, ELEV_H / 2, -ELEV_W / 4, elevDoorMat, false);
-  const elevR = mkBox(scene, 'elevR', 0.04, ELEV_H, DOOR_PANEL_W, Z1_X1 + 0.02, ELEV_H / 2,  ELEV_W / 4, elevDoorMat, false);
+  // Use dynamic MeshBuilder.CreateBox (NOT mkBox) so landing doors are NOT world-matrix-frozen and actually slide open!
+  const elevL = MeshBuilder.CreateBox('elevL', { width: 0.04, height: ELEV_H, depth: DOOR_PANEL_W }, scene);
+  elevL.position = new Vector3(Z1_X1 + 0.02, ELEV_H / 2, -ELEV_W / 4);
+  elevL.material = elevDoorMat;
+  elevL.checkCollisions = false;
+  elevL.isPickable = false;
 
-  // Solid alcove recess & collision wall (collision disabled on elevBlock to allow entering elevator cabin)
-  mkBox(scene, 'elevAlcove', 0.20, ELEV_H, ELEV_W, Z1_X1 + 0.15, ELEV_H / 2, 0, solidMat(scene, 'alcoveMat', 0.35, 0.33, 0.32), false);
+  const elevR = MeshBuilder.CreateBox('elevR', { width: 0.04, height: ELEV_H, depth: DOOR_PANEL_W }, scene);
+  elevR.position = new Vector3(Z1_X1 + 0.02, ELEV_H / 2, ELEV_W / 4);
+  elevR.material = elevDoorMat;
+  elevR.checkCollisions = false;
+  elevR.isPickable = false;
+
+  // Transparent blocker reference only (no opaque elevAlcove blocking view into the animated elevator cabin)
   mkBox(scene, 'elevBlock', 0.15, Z1_H, ELEV_W, Z1_X1 + 0.08, Z1_H / 2, 0, invisMat(scene, 'elevBlockMat'), false);
 
   // Digital Floor Indicator Header
   {
-    const IND_W = 1.40;
-    const IND_H = 0.16;
+    const IND_W = 1.65;
+    const IND_H = 0.22;
     mkBox(scene, 'indBezel', 0.05, IND_H + 0.04, IND_W + 0.04, Z1_X1 - 0.02, ELEV_H + EF_T + IND_H / 2 + 0.02, 0, bronzeMat, false);
 
     const indTex = new DynamicTexture('indTex', { width: 512, height: 128 }, scene, false);
@@ -3359,10 +3571,10 @@ export async function buildScene(scene: Scene): Promise<Environment> {
     ictx.strokeRect(4, 4, 504, 120);
 
     ictx.fillStyle = '#2DD4BF';
-    ictx.font = 'bold 54px monospace';
+    ictx.font = 'bold 38px monospace';
     ictx.textAlign = 'center';
     ictx.textBaseline = 'middle';
-    ictx.fillText('▲  LEVEL 04  ▲', 256, 64);
+    ictx.fillText('FLOOR 01 · BACKEND', 256, 64);
     indTex.update();
 
     const indMat = new StandardMaterial('indMat', scene);
@@ -3584,11 +3796,13 @@ export async function buildScene(scene: Scene): Promise<Environment> {
 
   const rectRugMat = new StandardMaterial('rectRugMat', scene);
   rectRugMat.diffuseTexture = rectRugTex;
-  rectRugMat.specularPower  = 6;
+  rectRugMat.specularColor  = new Color3(0, 0, 0);
+  rectRugMat.specularPower  = 1;
 
   const roundRugMat = new StandardMaterial('roundRugMat', scene);
   roundRugMat.diffuseTexture = roundRugTex;
-  roundRugMat.specularPower  = 6;
+  roundRugMat.specularColor  = new Color3(0, 0, 0);
+  roundRugMat.specularPower  = 1;
 
   // Calibrated sitting constants
   const SEATED_Y = 0.88; // Couch cushion sitting height
@@ -3812,7 +4026,8 @@ export async function buildScene(scene: Scene): Promise<Environment> {
   const r2RugTex = createWovenRugTexture(scene, false);
   const r2RugMat = new StandardMaterial('r2RugMat', scene);
   r2RugMat.diffuseTexture = r2RugTex;
-  r2RugMat.specularPower = 6;
+  r2RugMat.specularColor = new Color3(0, 0, 0);
+  r2RugMat.specularPower = 1;
 
   const r2RugN = mkBox(scene, 'r2_rug_north', 9.6, 0.015, 4.8, -6.5, 0.008, 4.5, r2RugMat, false);
   r2RugN.receiveShadows = true;
@@ -3847,8 +4062,9 @@ export async function buildScene(scene: Scene): Promise<Environment> {
   const blondeOakTex = createBlondeOakSlatTexture(scene);
   blondeOakTex.wrapU = Texture.WRAP_ADDRESSMODE;
   blondeOakTex.wrapV = Texture.WRAP_ADDRESSMODE;
-  blondeOakTex.uScale = 6;
-  blondeOakTex.vScale = 2;
+  blondeOakTex.uScale = 2;
+  blondeOakTex.vScale = 1;
+  blondeOakTex.anisotropicFilteringLevel = 8;
 
   const blondeOakMat = new StandardMaterial('blondeOakMat', scene);
   blondeOakMat.diffuseTexture = blondeOakTex;
@@ -4390,7 +4606,7 @@ export async function buildScene(scene: Scene): Promise<Environment> {
   spawnProp('plant', 0.2, 0, -9.2, 0, 1.15, 'r2_coffee_plant');
   spawnProp('plant', 0.2, 0, 9.2, 0, 1.15, 'r2_agile_plant');
 
-  // ── SHADOWS CONFIGURATION ──────────────────────────────────────────────────
+  // ── SHADOWS CONFIGURATION & FLOOR 1 STATIC BATCHING ──────────────────────
 
   const ENV_PREFIXES = [
     'floor', 'ceiling', 'soffit', 'baseboard', 'pilaster',
@@ -4408,13 +4624,18 @@ export async function buildScene(scene: Scene): Promise<Environment> {
 
   // Only major ground furniture casts shadows (no tiny micro-props, screws, cables, or monitors)
   const SHADOW_KEYWORDS = ['couch', 'table', 'plinth', 'desk', 'chair'];
+  const f1Excluded = new Set<AbstractMesh>([elevL, elevR]);
+  const skylineMesh = scene.getMeshByName('skyline_360_cylinder');
+  if (skylineMesh) f1Excluded.add(skylineMesh);
+
   for (const mesh of scene.meshes) {
     if (mesh.name === '__root__') continue;
     const nameLower = mesh.name.toLowerCase();
     const isMajorFurniture = SHADOW_KEYWORDS.some(k => nameLower.includes(k));
     const isEnv = ENV_PREFIXES.some(p => mesh.name.startsWith(p));
-    if (isMajorFurniture && !isEnv) {
+    if (isMajorFurniture && !isEnv && mesh.isVisible) {
       shadowGen.addShadowCaster(mesh, false);
+      f1Excluded.add(mesh); // Keep shadow-casting furniture meshes unmerged so instances & baked shadow stay intact
     }
   }
 
@@ -4424,14 +4645,81 @@ export async function buildScene(scene: Scene): Promise<Environment> {
     sm.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
   }
 
-  // ── Build Floor 2 (Frontend Engineering Department) ──────────────────────
-  const floor2Doors = await buildFloor2(scene, env, spawnProp);
+  // Batch Floor 1 static architectural & procedural meshes immediately
+  const f1RawMeshes = scene.meshes.filter((m) => m !== skylineMesh);
+  const f1Meshes = batchStaticFloorMeshes(f1RawMeshes, f1Excluded, 'f1');
+  const f1Lights: Light[] = scene.lights.filter((l) => l instanceof PointLight);
+  const f1LightSet = new Set(f1Lights);
 
-  // ── Initialize Interactive 3D Elevator Transit System ────────────────────
+  // Keep static materials unfrozen so Babylon/WebKit (Safari) always keeps shader
+  // defines & active lights valid when switching between Floor 1 and Floor 2.
+  let f2Meshes: AbstractMesh[] = [];
+  let f2Lights: Light[] = [];
+  let floor2Promise: Promise<void> | null = null;
+
+  const setFloorGroupActive = (meshes: AbstractMesh[], lights: Light[], active: boolean) => {
+    for (const m of meshes) {
+      if (m.isDisposed()) continue;
+      if (m.metadata === null || m.metadata === undefined) m.metadata = {};
+      if (m.metadata.origCollide === undefined) m.metadata.origCollide = m.checkCollisions;
+      if (m.metadata.origVisible === undefined) m.metadata.origVisible = m.isVisible;
+
+      // Toggle isVisible + checkCollisions instead of setEnabled(false) so merged/frozen
+      // static geometry batches never get stuck invisible or black in Safari/WebKit.
+      m.isVisible = active && m.metadata.origVisible;
+      m.checkCollisions = active && m.metadata.origCollide;
+      if (active) {
+        if (m.material && m.material.isFrozen) {
+          m.material.unfreeze();
+        }
+        if (m instanceof Mesh) {
+          m.markAsDirty();
+        }
+      }
+    }
+    for (const l of lights) {
+      l.setEnabled(active);
+    }
+  };
+
+  env.setActiveFloor = (floor: 1 | 2) => {
+    setFloorGroupActive(f1Meshes, f1Lights, floor === 1);
+    setFloorGroupActive(f2Meshes, f2Lights, floor === 2);
+    scene.resetCachedMaterial();
+    if (floor === 1 && sm) {
+      sm.resetRefreshCounter();
+    }
+  };
+
+  // ── Initialize Interactive 3D Elevator Transit System (Floor 1 ready immediately) ─
   const elevatorManager = new ElevatorManager(scene);
-  elevatorManager.init(env, { left: elevL, right: elevR }, floor2Doors);
+  elevatorManager.init(env, { left: elevL, right: elevR });
   env.elevatorManager = elevatorManager;
   (scene as any).elevatorManager = elevatorManager;
+
+  // ── Deferred Floor 2 Build (built on-demand when elevator is used, keeping Floor 1 hitch-free) ─
+  env.ensureFloor2Ready = () => {
+    if (!floor2Promise) {
+      floor2Promise = (async () => {
+        const existingMeshes = new Set(scene.meshes);
+        const existingLights = new Set(scene.lights);
+        const floor2Doors = await buildFloor2(scene, env, spawnProp);
+        // Only sweep genuine Floor 2 geometry; never capture remote player avatars/nametags that join mid-build.
+        const isAvatarMesh = (m: AbstractMesh) =>
+          m.name.startsWith('remote_') ||
+          m.name.startsWith('nametag_') ||
+          m.name.includes('_char_') ||
+          m.name === 'playerCapsule';
+        const f2RawMeshes = scene.meshes.filter((m) => !existingMeshes.has(m) && !isAvatarMesh(m));
+        const f2Excluded = new Set<AbstractMesh>([floor2Doors.left, floor2Doors.right]);
+        f2Meshes = batchStaticFloorMeshes(f2RawMeshes, f2Excluded, 'f2');
+        f2Lights = scene.lights.filter((l) => !existingLights.has(l) && !f1LightSet.has(l));
+        elevatorManager.setFloor2Doors(floor2Doors);
+        setFloorGroupActive(f2Meshes, f2Lights, false);
+      })();
+    }
+    return floor2Promise;
+  };
 
   console.log(`[Redesign] SimOffice Lounge built with ${env.triggers.length} calibrated SIT triggers.`);
   return env;

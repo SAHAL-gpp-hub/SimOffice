@@ -3,7 +3,11 @@ import { useShellStore } from './store';
 import { loginTeacher } from '../api/auth';
 import './teacher.css';
 
-import type { DashboardData, TeamFilterMode } from './teacher/types';
+import {
+  formatDepartmentLabel,
+  type DashboardData,
+  type TeamFilterMode,
+} from './teacher/types';
 import { TeacherHeader, type TeacherNavTab } from './teacher/TeacherHeader';
 import { TeacherStatsBar } from './teacher/TeacherStatsBar';
 import { TeacherTeamCard } from './teacher/TeacherTeamCard';
@@ -13,6 +17,7 @@ import { TeacherCommsView } from './teacher/TeacherCommsView';
 import { TeacherHintModal } from './teacher/TeacherHintModal';
 import { TeacherEndSessionModal } from './teacher/TeacherEndSessionModal';
 import { TeacherSessionSwitcherModal } from './teacher/TeacherSessionSwitcherModal';
+import { TeacherProblemModal } from './teacher/TeacherProblemModal';
 import { TeacherDebriefScreen } from './teacher/TeacherDebriefScreen';
 import {
   IconCheck,
@@ -26,17 +31,17 @@ export function TeacherDashboard() {
   const { workstation, reset } = useShellStore();
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [isPolling, setIsPolling] = useState(false);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
 
-  // Active top-level navigation tab
   const initialTab =
     (new URLSearchParams(window.location.search).get('tab') as TeacherNavTab) || 'matrix';
   const [activeTab, setActiveTab] = useState<TeacherNavTab>(initialTab);
 
   // Modals state
-  const [selectedHintTeamId, setSelectedHintTeamId] = useState<string | null>(null);
+  const [hintTarget, setHintTarget] = useState<{ teamId: string; contextLabel?: string | null } | null>(null);
   const [showEndSessionModal, setShowEndSessionModal] = useState(false);
   const [showSessionSwitcher, setShowSessionSwitcher] = useState(false);
+  const [showProblemModal, setShowProblemModal] = useState(false);
 
   // Search & Filter in Incident Matrix
   const [filterMode, setFilterMode] = useState<TeamFilterMode>('all');
@@ -44,13 +49,12 @@ export function TeacherDashboard() {
 
   // Simulated Sandbox mode
   const [isSimulatedDemo, setIsSimulatedDemo] = useState(
-    new URLSearchParams(window.location.search).get('sim') === '1'
+    new URLSearchParams(window.location.search).get('sim') === '1',
   );
 
-  // Toast alert
+  // Toast alert (anchored bottom-right so it never occludes header/KPI controls)
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  // Initial session ID: from store, localStorage, or fallback to DEMO01
   const initialSession =
     workstation.teamId && workstation.teamId !== '123' && workstation.teamId !== 'default-session'
       ? workstation.teamId
@@ -58,19 +62,17 @@ export function TeacherDashboard() {
 
   const [currentSessionId, setCurrentSessionId] = useState(initialSession);
 
-  // Teacher token
   const [token, setToken] = useState(
-    workstation.token || localStorage.getItem('teacherToken') || ''
+    workstation.token || localStorage.getItem('teacherToken') || '',
   );
   const [isAuthenticating, setIsAuthenticating] = useState(false);
 
-  // Ref to track seen students to avoid spamming the timeline
   const seenStudentsRef = useRef<Set<string>>(new Set());
   const seenResolvedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3000);
+    const timer = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -78,7 +80,12 @@ export function TeacherDashboard() {
     setToast({ message, type });
   };
 
-  const autoLogin = async () => {
+  const resetTrackingRefs = () => {
+    seenStudentsRef.current.clear();
+    seenResolvedRef.current.clear();
+  };
+
+  const autoLogin = async (): Promise<string | null> => {
     setIsAuthenticating(true);
     setError(null);
     try {
@@ -95,49 +102,47 @@ export function TeacherDashboard() {
     }
   };
 
-  const fetchDashboard = async (authToken = token, sid = currentSessionId) => {
+  const fetchDashboard = async (
+    authToken = token,
+    sid = currentSessionId,
+    manual = false,
+  ) => {
     let effectiveToken = authToken;
     if (!effectiveToken || effectiveToken === 'MOCK_TEACHER_TOKEN') {
       effectiveToken = (await autoLogin()) || '';
       if (!effectiveToken) return;
     }
 
-    setIsPolling(true);
+    if (manual) setIsManualRefreshing(true);
     try {
-      const res = await fetch(`/api/sessions/${sid}/dashboard`, {
+      let res = await fetch(`/api/sessions/${sid}/dashboard`, {
         headers: { Authorization: `Bearer ${effectiveToken}` },
       });
+      if (res.status === 401) {
+        const fresh = await autoLogin();
+        if (!fresh) return;
+        effectiveToken = fresh;
+        res = await fetch(`/api/sessions/${sid}/dashboard`, {
+          headers: { Authorization: `Bearer ${fresh}` },
+        });
+      }
       if (!res.ok) {
-        if (res.status === 401) {
-          const fresh = await autoLogin();
-          if (fresh) {
-            const retryRes = await fetch(`/api/sessions/${sid}/dashboard`, {
-              headers: { Authorization: `Bearer ${fresh}` },
-            });
-            if (retryRes.ok) {
-              const json = await retryRes.json();
-              setData(json);
-              setError(null);
-              return;
-            }
-          }
-        }
         const errText = await res.text();
         throw new Error(`Failed to load dashboard (${res.status}): ${errText}`);
       }
-      const json = await res.json();
+      const json: DashboardData = await res.json();
       setData(json);
       setError(null);
     } catch (err: any) {
       setError(err.message || 'Failed to load telemetry dashboard');
     } finally {
-      setIsPolling(false);
+      if (manual) setIsManualRefreshing(false);
     }
   };
 
   useEffect(() => {
-    fetchDashboard(token, currentSessionId);
-    const interval = setInterval(() => fetchDashboard(token, currentSessionId), 4000);
+    fetchDashboard(token, currentSessionId, false);
+    const interval = setInterval(() => fetchDashboard(token, currentSessionId, false), 4000);
     return () => clearInterval(interval);
   }, [currentSessionId, token]);
 
@@ -145,13 +150,13 @@ export function TeacherDashboard() {
   useEffect(() => {
     if (!data?.teams) return;
     data.teams.forEach((t) => {
-      const deptName = t.departmentCode ? `${t.departmentCode.toUpperCase()} Team` : 'Squad';
+      const deptName = formatDepartmentLabel(t.departmentCode);
       if (t.outcomeState === 'resolved' && !seenResolvedRef.current.has(t.teamId)) {
         seenResolvedRef.current.add(t.teamId);
         teacherEventBus.addEvent({
           type: 'resolved',
           title: `Milestone Verified · ${deptName}`,
-          desc: `${deptName} solved the incident! All verification tests passed.`,
+          desc: `${deptName} solved the incident! All verification checks passed.`,
           badge: 'SOLVED',
         });
       }
@@ -162,7 +167,7 @@ export function TeacherDashboard() {
             r.displayName,
             deptName,
             r.seated ? 'seated' : 'joined',
-            r.deskId
+            r.deskId,
           );
         }
       });
@@ -170,11 +175,87 @@ export function TeacherDashboard() {
   }, [data]);
 
   const handleSwitchSession = (newSid: string) => {
-    const clean = newSid.trim() || 'DEMO01';
+    const clean = newSid.trim().toUpperCase() || 'DEMO01';
+    resetTrackingRefs();
     setCurrentSessionId(clean);
+    setActiveTab('matrix');
     localStorage.setItem('teacherSessionId', clean);
-    fetchDashboard(token, clean);
-    showToast(`Switched active session to ${clean}`, 'success');
+    fetchDashboard(token, clean, true);
+    showToast(`Switched to room ${clean}`, 'success');
+  };
+
+  const handleStartSession = async () => {
+    try {
+      const res = await fetch(`/api/sessions/${currentSessionId}/start`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error(await res.text());
+      showToast(`Starting room ${currentSessionId}…`, 'success');
+      setTimeout(() => fetchDashboard(token, currentSessionId, true), 500);
+    } catch (err: any) {
+      showToast(`Could not start session: ${err.message}`, 'error');
+    }
+  };
+
+  const handleAssignProblem = async (problemKey: string) => {
+    const res = await fetch(`/api/sessions/${currentSessionId}/problem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ problemKey }),
+    });
+    if (!res.ok) {
+      const msg = await res.text();
+      showToast(`Failed to assign problem: ${msg}`, 'error');
+      throw new Error(msg);
+    }
+    const json = await res.json();
+    resetTrackingRefs();
+    teacherEventBus.addEvent({
+      type: 'status',
+      title: `Mission Switched · ${json.problem.title}`,
+      desc: `Assigned ${json.problem.targetFile} to room ${json.joinCode || currentSessionId} and reset ${json.teamsReset} team sandbox(es).`,
+      badge: 'MISSION',
+    });
+    showToast(`Assigned "${json.problem.title}" to ${json.joinCode || currentSessionId}`, 'success');
+    await fetchDashboard(token, currentSessionId, true);
+  };
+
+  const handleLaunchNewRoom = async (opts: {
+    problemKey: string;
+    classId?: string;
+    timeLimitMinutes: number;
+  }) => {
+    const res = await fetch('/api/teacher/sessions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(opts),
+    });
+    if (!res.ok) {
+      const msg = await res.text();
+      showToast(`Failed to launch room: ${msg}`, 'error');
+      throw new Error(msg);
+    }
+    const json = await res.json();
+    const joinCode = json.joinCode as string;
+    resetTrackingRefs();
+    setCurrentSessionId(joinCode);
+    setActiveTab('matrix');
+    localStorage.setItem('teacherSessionId', joinCode);
+    teacherEventBus.addEvent({
+      type: 'status',
+      title: `New Room Launched · ${joinCode}`,
+      desc: `${json.problem.title} (${json.problem.targetFile}) is live and ready for students.`,
+      badge: 'NEW ROOM',
+    });
+    showToast(`Launched room ${joinCode} with "${json.problem.title}"`, 'success');
+    await fetchDashboard(token, joinCode, true);
   };
 
   const handleSendHint = async (teamId: string, message: string) => {
@@ -190,14 +271,14 @@ export function TeacherDashboard() {
       if (!res.ok) {
         throw new Error(await res.text());
       }
-      showToast('Tactical clue dispatched to sector', 'success');
+      showToast('Clue dispatched to sector', 'success');
     } catch (err: any) {
       showToast(`Failed to send clue: ${err.message}`, 'error');
       throw err;
     }
   };
 
-  const handleBroadcast = async (text: string) => {
+  const handleBroadcast = async (text: string, teamId?: string | null) => {
     try {
       const res = await fetch(`/api/sessions/${currentSessionId}/announcements`, {
         method: 'POST',
@@ -205,12 +286,15 @@ export function TeacherDashboard() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, teamId: teamId || null }),
       });
       if (!res.ok) {
         throw new Error(await res.text());
       }
-      showToast('Announcement broadcast to all student workstations', 'success');
+      showToast(
+        teamId ? 'Announcement sent to selected sector' : 'Announcement broadcast to all students',
+        'success',
+      );
     } catch (err: any) {
       showToast(`Broadcast failed: ${err.message}`, 'error');
       throw err;
@@ -228,7 +312,7 @@ export function TeacherDashboard() {
       }
       showToast('Session concluded. Compiling debrief analytics…', 'info');
       setActiveTab('debrief');
-      await fetchDashboard();
+      await fetchDashboard(token, currentSessionId, true);
     } catch (err: any) {
       showToast(`Failed to conclude session: ${err.message}`, 'error');
       throw err;
@@ -247,6 +331,8 @@ export function TeacherDashboard() {
           fullFixChecksPassed: 1,
           fullFixChecksTotal: 1,
           diagnosticChecksPassed: 1,
+          diagnosticChecksTotal: 1,
+          firstPassAt: new Date().toISOString(),
           roster: [
             { rosterEntryId: 'r1', displayName: 'Maya Lin', connected: true, seated: true, deskId: 'desk-1' },
             { rosterEntryId: 'r2', displayName: 'Alex Rivera', connected: true, seated: true, deskId: 'desk-2' },
@@ -259,7 +345,6 @@ export function TeacherDashboard() {
     return [];
   }, [rawTeams, isSimulatedDemo]);
 
-  // Filtered teams for Incident Matrix
   const filteredTeams = useMemo(() => {
     return teams.filter((team) => {
       if (filterMode === 'resolved' && team.outcomeState !== 'resolved') return false;
@@ -275,43 +360,26 @@ export function TeacherDashboard() {
     });
   }, [teams, filterMode, searchQuery]);
 
-  // Total student count across all teams
-  const totalStudents = useMemo(() => {
-    return teams.reduce((acc, t) => acc + (t.roster?.length || 0), 0);
-  }, [teams]);
+  const totalStudents = useMemo(
+    () => teams.reduce((acc, t) => acc + (t.roster?.length || 0), 0),
+    [teams],
+  );
 
   const isDebriefState =
     data?.sessionStatus === 'ended' ||
     data?.sessionStatus === 'torn_down' ||
     data?.sessionStatus === 'debriefed';
 
+  const displayCode = data?.joinCode || currentSessionId;
+
   return (
     <div className="tc-workspace" role="main" aria-label="SimOffice Instructor Command Console">
-      {/* Toast Alert */}
+      {/* Toast Alert anchored bottom-right so it never covers header or KPI bar */}
       {toast && (
         <div
-          style={{
-            position: 'absolute',
-            top: '72px',
-            right: '24px',
-            zIndex: 1000,
-            background:
-              toast.type === 'success'
-                ? 'rgba(16, 185, 129, 0.95)'
-                : toast.type === 'error'
-                ? 'rgba(244, 63, 94, 0.95)'
-                : 'rgba(56, 189, 248, 0.95)',
-            color: '#fff',
-            padding: '10px 18px',
-            borderRadius: '10px',
-            fontSize: '13px',
-            fontWeight: 700,
-            boxShadow: '0 12px 36px rgba(0,0,0,0.65)',
-            backdropFilter: 'blur(20px)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-          }}
+          className={`tc-toast tc-toast--${toast.type}`}
+          role="status"
+          aria-live="polite"
         >
           {toast.type === 'success' ? (
             <IconCheck size={15} />
@@ -325,53 +393,60 @@ export function TeacherDashboard() {
       {/* Edge-to-Edge Navigation Bar */}
       <TeacherHeader
         sessionId={currentSessionId}
+        joinCode={data?.joinCode}
         sessionStatus={data?.sessionStatus || 'active'}
-        activeTab={activeTab}
+        startedAt={data?.startedAt}
+        timeLimitMinutes={data?.timeLimitMinutes}
+        activeTab={isDebriefState ? 'debrief' : activeTab}
         onSelectTab={setActiveTab}
-        isPolling={isPolling}
+        isManualRefreshing={isManualRefreshing}
         totalStudents={totalStudents}
-        onRefresh={() => fetchDashboard()}
+        onRefresh={() => fetchDashboard(token, currentSessionId, true)}
         onOpenSwitchSession={() => setShowSessionSwitcher(true)}
+        onOpenProblemModal={() => setShowProblemModal(true)}
+        onStartSession={handleStartSession}
+        onCopyResult={(ok) =>
+          showToast(
+            ok ? `Copied join code "${displayCode}"` : 'Could not copy automatically — copy from header',
+            ok ? 'success' : 'error',
+          )
+        }
         onExit={reset}
       />
 
       {/* Aerospace Liquid Glass HUD Metric Strip */}
       <TeacherStatsBar
         teams={teams}
+        problem={data?.problem}
         isSimulatedDemo={isSimulatedDemo}
+        onOpenProblemModal={() => setShowProblemModal(true)}
         onToggleSimulatedDemo={() => {
-          setIsSimulatedDemo(!isSimulatedDemo);
+          const next = !isSimulatedDemo;
+          setIsSimulatedDemo(next);
           showToast(
-            !isSimulatedDemo
-              ? 'Activated 4-desk simulation sandbox preview'
+            next
+              ? 'Activated 4-desk sandbox preview'
               : 'Switched back to live telemetry',
-            'info'
+            'info',
           );
         }}
       />
 
-      {/* Error Alert Banner if any */}
+      {/* Error Alert Banner */}
       {error && (
-        <div
-          style={{
-            background: 'var(--tc-rose-tint)',
-            borderBottom: '1px solid var(--tc-rose-border)',
-            padding: '10px 24px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            fontSize: '12.5px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#fca5a5' }}>
-            <IconAlertCircle size={15} color="#fca5a5" />
+        <div className="tc-error-banner" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--tc-rose)', fontWeight: 600 }}>
+            <IconAlertCircle size={15} color="var(--tc-rose)" />
             <span>{error}</span>
           </div>
           <button
             type="button"
             className="tc-btn"
             style={{ padding: '4px 10px', fontSize: '11px' }}
-            onClick={autoLogin}
+            onClick={async () => {
+              const fresh = await autoLogin();
+              if (fresh) fetchDashboard(fresh, currentSessionId, true);
+            }}
             disabled={isAuthenticating}
           >
             {isAuthenticating ? 'Connecting…' : 'Re-Authenticate'}
@@ -379,27 +454,28 @@ export function TeacherDashboard() {
         </div>
       )}
 
-      {/* Main Workspace Body based on Active Tab */}
+      {/* Main Workspace Body */}
       {activeTab === 'debrief' || isDebriefState ? (
         <TeacherDebriefScreen
           sessionId={currentSessionId}
+          joinCode={data?.joinCode}
+          sessionStatus={data?.sessionStatus}
+          startedAt={data?.startedAt}
           token={token}
+          liveTeams={teams}
           onReturnToDashboard={() => setActiveTab('matrix')}
+          onNotify={showToast}
         />
       ) : activeTab === 'roster' ? (
         <TeacherRosterView
           teams={teams}
-          onSendHint={(teamId) => setSelectedHintTeamId(teamId)}
+          onSendHint={(teamId, contextLabel) => setHintTarget({ teamId, contextLabel })}
         />
       ) : activeTab === 'broadcast' ? (
-        <TeacherCommsView
-          teams={teams}
-          onBroadcast={handleBroadcast}
-        />
+        <TeacherCommsView teams={teams} onBroadcast={handleBroadcast} />
       ) : (
-        /* Default: Balanced 2-Column Workspace (65% Teams + 35% Sidebar) */
         <div className="tc-two-col-workspace">
-          {/* Column 1: Left Primary Area (65%) */}
+          {/* Column 1: Main Team Cards */}
           <main className="tc-primary-area" aria-label="Active Teams and Diagnostic Progress">
             <div className="tc-stage-toolbar">
               <div className="tc-filter-pillbox" role="tablist">
@@ -426,80 +502,74 @@ export function TeacherDashboard() {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <div className="tc-search-wrap">
-                  <span className="tc-search-icon-svg" aria-hidden="true">
-                    <IconSearch size={14} />
-                  </span>
-                  <input
-                    type="search"
-                    className="tc-search-input-field"
-                    placeholder="Search student, desk, or department…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    aria-label="Filter teams"
-                  />
-                </div>
+              <div className="tc-search-wrap">
+                <span className="tc-search-icon-svg" aria-hidden="true">
+                  <IconSearch size={14} />
+                </span>
+                <input
+                  type="search"
+                  className="tc-search-input-field"
+                  placeholder="Search student or sector…"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  aria-label="Filter teams"
+                />
               </div>
             </div>
 
-            {/* Team Cards */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               {filteredTeams.length > 0 ? (
                 filteredTeams.map((team) => (
                   <TeacherTeamCard
                     key={team.teamId}
                     team={team}
-                    onSendHint={(teamId) => setSelectedHintTeamId(teamId)}
+                    problem={data?.problem}
+                    startedAt={data?.startedAt}
+                    onSendHint={(teamId, contextLabel) =>
+                      setHintTarget({ teamId, contextLabel })
+                    }
                     isSimulatedDemo={isSimulatedDemo}
                   />
                 ))
               ) : (
-                <div
-                  style={{
-                    textAlign: 'center',
-                    padding: '48px 24px',
-                    background: 'var(--tc-glass-bg)',
-                    borderRadius: '14px',
-                    border: '1px solid var(--tc-border)',
-                    boxShadow: 'var(--tc-shadow-md)',
-                  }}
-                >
-                  <IconCpu size={32} color="var(--tc-cyan)" />
-                  <h3 style={{ margin: '12px 0 6px', fontSize: '16px', color: '#fff', fontWeight: 700 }}>
+                <div className="tc-empty-card">
+                  <IconCpu size={32} color="var(--tc-navy)" />
+                  <h3 style={{ margin: '12px 0 6px', fontSize: '16px', color: 'var(--tc-navy)', fontWeight: 800 }}>
                     {searchQuery ? 'No matching teams found' : 'Awaiting Student Arrivals'}
                   </h3>
                   <p style={{ margin: 0, fontSize: '13px', color: 'var(--tc-text-muted)' }}>
                     {searchQuery
                       ? 'Try clearing your search query or switching filters.'
-                      : `Students can join this session using join code "${currentSessionId}".`}
+                      : `Students can join using code "${displayCode}".`}
                   </p>
                 </div>
               )}
             </div>
           </main>
 
-          {/* Column 2: Right Sidebar (35%) */}
+          {/* Column 2: Right Sidebar */}
           <TeacherSidebar
             teams={teams}
+            problem={data?.problem}
             onBroadcast={handleBroadcast}
             onSendHint={handleSendHint}
             onOpenEndSession={() => setShowEndSessionModal(true)}
-            isSimulatedDemo={isSimulatedDemo}
+            onOpenProblemModal={() => setShowProblemModal(true)}
           />
         </div>
       )}
 
-      {/* Accessible Hint Modal */}
+      {/* Modals */}
       <TeacherHintModal
-        isOpen={selectedHintTeamId !== null}
+        isOpen={hintTarget !== null}
         teams={teams}
-        selectedTeamId={selectedHintTeamId}
-        onClose={() => setSelectedHintTeamId(null)}
+        problem={data?.problem}
+        selectedTeamId={hintTarget?.teamId || null}
+        contextLabel={hintTarget?.contextLabel}
+        onClose={() => setHintTarget(null)}
         onSendHint={handleSendHint}
       />
 
-      {/* Accessible End Session Modal */}
       <TeacherEndSessionModal
         isOpen={showEndSessionModal}
         teams={teams}
@@ -507,12 +577,24 @@ export function TeacherDashboard() {
         onConfirmEnd={handleEndSession}
       />
 
-      {/* Accessible Session Switcher Modal */}
       <TeacherSessionSwitcherModal
         isOpen={showSessionSwitcher}
+        token={token}
         currentSessionId={currentSessionId}
         onClose={() => setShowSessionSwitcher(false)}
         onSwitchSession={handleSwitchSession}
+        onOpenNewProblemRoom={() => setShowProblemModal(true)}
+      />
+
+      <TeacherProblemModal
+        isOpen={showProblemModal}
+        token={token}
+        currentSessionId={displayCode}
+        currentSessionStatus={data?.sessionStatus}
+        currentProblemKey={data?.problem?.key}
+        onClose={() => setShowProblemModal(false)}
+        onAssignProblem={handleAssignProblem}
+        onLaunchNewRoom={handleLaunchNewRoom}
       />
     </div>
   );

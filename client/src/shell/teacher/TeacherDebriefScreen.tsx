@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { DebriefData } from './types';
+import {
+  formatDepartmentLabel,
+  formatSolveDuration,
+  type DashboardTeam,
+  type DebriefData,
+  type TeamDebriefSummary,
+} from './types';
 import {
   IconAward,
   IconFileText,
@@ -12,86 +18,113 @@ import {
 
 interface Props {
   sessionId: string;
+  joinCode?: string;
+  sessionStatus?: string;
+  startedAt?: string | null;
   token: string;
+  liveTeams: DashboardTeam[];
   onReturnToDashboard?: () => void;
+  onNotify?: (message: string, type: 'success' | 'error' | 'info') => void;
 }
 
-export function TeacherDebriefScreen({ sessionId, token, onReturnToDashboard }: Props) {
+function escapeCsvCell(val: unknown): string {
+  const s = String(val ?? '');
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+export function TeacherDebriefScreen({
+  sessionId,
+  joinCode,
+  sessionStatus = 'active',
+  startedAt,
+  token,
+  liveTeams,
+  onReturnToDashboard,
+  onNotify,
+}: Props) {
   const [data, setData] = useState<DebriefData | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [revealingTeamId, setRevealingTeamId] = useState<string | null>(null);
 
+  const isEnded =
+    sessionStatus === 'ended' ||
+    sessionStatus === 'torn_down' ||
+    sessionStatus === 'debriefed';
+
   const fetchDebrief = async () => {
+    if (!isEnded) return;
+    setLoading(true);
     try {
       const res = await fetch(`/api/sessions/${sessionId}/debrief`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`Failed to load debrief: ${text || res.statusText}`);
+        throw new Error(text || res.statusText);
       }
       const json = await res.json();
       setData(json);
       setError(null);
     } catch (err: any) {
-      setError(err.message || 'Failed to load debrief analytics');
+      setError(err?.message || 'Failed to load debrief analytics');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    if (!isEnded) {
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     fetchDebrief();
-    const intervalId = setInterval(fetchDebrief, 5000);
+    const intervalId = setInterval(fetchDebrief, 6000);
     return () => clearInterval(intervalId);
-  }, [sessionId, token]);
+  }, [sessionId, token, isEnded]);
 
   const revealFix = async (teamId: string) => {
     setRevealingTeamId(teamId);
     try {
-      await fetch(`/api/sessions/${sessionId}/teams/${teamId}/reveal-fix`, {
+      const res = await fetch(`/api/sessions/${sessionId}/teams/${teamId}/reveal-fix`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      await fetchDebrief();
-    } catch {
-      alert('Failed to dispatch solution reveal to team');
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || `HTTP ${res.status}`);
+      }
+      onNotify?.('Reference solution revealed to team debrief.', 'success');
+      if (isEnded) await fetchDebrief();
+    } catch (err: any) {
+      onNotify?.(`Failed to reveal solution: ${err?.message || 'Unknown error'}`, 'error');
     } finally {
       setRevealingTeamId(null);
     }
   };
 
-  const isNotYetEnded =
-    error &&
-    (error.toLowerCase().includes('not yet in debrief state') ||
-      error.toLowerCase().includes('400') ||
-      error.toLowerCase().includes('bad request'));
-
-  const sampleDebriefData: DebriefData = {
-    sessionStatus: 'active_preview',
-    teams: [
-      {
-        team_id: '99528558-be',
-        label: 'Backend Engine Room',
-        department_name: 'Backend Engine Room',
-        outcome_state: 'resolved',
-        full_fix_checks_passed: 1,
-        full_fix_checks_total: 1,
-        diagnostic_checks_passed: 1,
-        diagnostic_checks_total: 1,
-        first_pass_at: new Date(Date.now() - 360000).toISOString(),
+  // While the session is active, render REAL live teams directly (zero fake rows & zero 400 errors)
+  const teams: TeamDebriefSummary[] = isEnded
+    ? data?.teams || []
+    : liveTeams.map((t) => ({
+        team_id: t.teamId,
+        label: formatDepartmentLabel(t.departmentCode),
+        department_name: formatDepartmentLabel(t.departmentCode),
+        outcome_state: t.outcomeState,
+        full_fix_checks_passed: t.fullFixChecksPassed || 0,
+        full_fix_checks_total: Math.max(1, t.fullFixChecksTotal || 1),
+        diagnostic_checks_passed: t.diagnosticChecksPassed || 0,
+        diagnostic_checks_total: Math.max(1, t.diagnosticChecksTotal || 1),
+        first_pass_at: t.firstPassAt || null,
         fix_revealed_at: null,
-      },
-    ],
-  };
+      }));
 
-  const effectiveData = data || (isNotYetEnded ? sampleDebriefData : null);
+  const displayCode = joinCode || sessionId;
 
-  // Export report to CSV
   const handleExportCsv = () => {
-    const activeTeams = effectiveData?.teams || [];
-    if (activeTeams.length === 0) return;
+    if (teams.length === 0) return;
 
     const headers = [
       'Team ID',
@@ -102,19 +135,21 @@ export function TeacherDebriefScreen({ sessionId, token, onReturnToDashboard }: 
       'Diagnostic Checks Passed',
       'Diagnostic Checks Total',
       'First Resolved At',
+      'Solve Duration',
       'Solution Revealed At',
     ];
 
-    const rows = activeTeams.map((t) => [
-      `"${t.team_id}"`,
-      `"${t.label || t.department_name || t.team_id}"`,
-      `"${t.outcome_state}"`,
+    const rows = teams.map((t) => [
+      escapeCsvCell(t.team_id),
+      escapeCsvCell(t.label || t.department_name || t.team_id),
+      escapeCsvCell(t.outcome_state),
       t.full_fix_checks_passed,
       t.full_fix_checks_total,
       t.diagnostic_checks_passed,
       t.diagnostic_checks_total,
-      t.first_pass_at ? `"${new Date(t.first_pass_at).toISOString()}"` : '""',
-      t.fix_revealed_at ? `"${new Date(t.fix_revealed_at).toISOString()}"` : '""',
+      escapeCsvCell(t.first_pass_at ? new Date(t.first_pass_at).toISOString() : ''),
+      escapeCsvCell(formatSolveDuration(startedAt, t.first_pass_at) || ''),
+      escapeCsvCell(t.fix_revealed_at ? new Date(t.fix_revealed_at).toISOString() : ''),
     ]);
 
     const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
@@ -122,54 +157,56 @@ export function TeacherDebriefScreen({ sessionId, token, onReturnToDashboard }: 
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `SimOffice_Debrief_${sessionId}_${Date.now()}.csv`);
+    link.setAttribute('download', `SimOffice_Debrief_${displayCode}_${Date.now()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify?.(`Exported CSV standings for ${displayCode}`, 'success');
   };
 
-  if (loading && !effectiveData) {
+  if (loading && isEnded && teams.length === 0) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: '14px' }}>
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          height: '100%',
+          gap: '14px',
+        }}
+      >
         <span className="tc-pulse-beacon" style={{ width: '14px', height: '14px' }} />
         <span style={{ color: 'var(--tc-cyan)', fontSize: '14px', fontWeight: 700 }}>
-          Compiling classroom debrief analytics & telemetry…
+          Compiling classroom debrief analytics…
         </span>
       </div>
     );
   }
 
-  const teams = effectiveData?.teams || [];
   const resolvedTeams = teams.filter((t) => t.outcome_state === 'resolved');
   const fastestTeam = [...resolvedTeams].sort((a, b) => {
     if (!a.first_pass_at) return 1;
     if (!b.first_pass_at) return -1;
     return new Date(a.first_pass_at).getTime() - new Date(b.first_pass_at).getTime();
   })[0];
+  const fastestDuration = fastestTeam
+    ? formatSolveDuration(startedAt, fastestTeam.first_pass_at)
+    : null;
 
   return (
     <div className="tc-debrief-screen" role="main" aria-label="Classroom Session Debrief">
-      {/* Active Session Notice Banner if viewed during active session */}
-      {isNotYetEnded && (
-        <div
-          style={{
-            background: 'var(--tc-cyan-tint)',
-            border: '1px solid var(--tc-cyan-border)',
-            boxShadow: 'var(--tc-cyan-glow)',
-            borderRadius: '12px',
-            padding: '14px 20px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '14px',
-          }}
-        >
+      {!isEnded && (
+        <div className="tc-debrief-notice">
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <IconShield size={20} color="var(--tc-cyan)" />
+            <IconShield size={20} color="var(--tc-cyan)" style={{ flexShrink: 0 }} />
             <div>
-              <strong style={{ color: '#fff', fontSize: '13.5px' }}>Live Standings Preview · Mission In Progress</strong>
+              <strong style={{ color: 'var(--tc-navy)', fontSize: '13.5px' }}>
+                Live Standings Preview · Mission In Progress
+              </strong>
               <p style={{ margin: 0, fontSize: '12px', color: 'var(--tc-text-secondary)' }}>
-                This classroom lab is currently active. The standings below reflect live progress. To release solutions and transition all student workstations to debrief mode, conclude the lab from the Active Lab view.
+                Showing live progress for room <code>{displayCode}</code>. Conclude the lab from Active Lab when ready to transition students to debrief mode.
               </p>
             </div>
           </div>
@@ -180,146 +217,224 @@ export function TeacherDebriefScreen({ sessionId, token, onReturnToDashboard }: 
               onClick={onReturnToDashboard}
               style={{ whiteSpace: 'nowrap' }}
             >
-              <span>Return to Active Lab</span>
+              Return to Active Lab
             </button>
           )}
         </div>
       )}
 
-      {/* Debrief Header Bar */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
+      {error && (
+        <div className="tc-inline-error" role="alert">
+          <span>Failed to load debrief summary: {error}</span>
+        </div>
+      )}
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '14px',
+        }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-          <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'var(--tc-mint-tint)', border: '1px solid var(--tc-mint-border)', color: 'var(--tc-mint)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: 'var(--tc-mint-glow)' }}>
+          <div className="tc-debrief-icon">
             <IconAward size={22} />
           </div>
           <div>
-            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#fff' }}>
-              Classroom Incident Debrief & Analytics
+            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: 'var(--tc-navy)' }}>
+              Classroom Incident Debrief & Standings
             </h2>
-            <div style={{ fontSize: '12px', color: 'var(--tc-text-muted)', display: 'flex', alignItems: 'center', gap: '8px', marginTop: '3px' }}>
-              <span>Room: <strong style={{ color: 'var(--tc-cyan)', fontFamily: 'var(--tc-font-mono)' }}>{sessionId}</strong></span>
+            <div
+              style={{
+                fontSize: '12px',
+                color: 'var(--tc-text-muted)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                marginTop: '3px',
+              }}
+            >
+              <span>
+                Room: <strong style={{ color: 'var(--tc-cyan)', fontFamily: 'var(--tc-font-mono)' }}>{displayCode}</strong>
+              </span>
               <span>·</span>
-              <span>Status: <strong style={{ color: 'var(--tc-mint)' }}>{isNotYetEnded ? 'Live Standings' : 'Session Concluded'}</strong></span>
+              <span>
+                Status: <strong style={{ color: isEnded ? 'var(--tc-mint)' : 'var(--tc-amber)' }}>{isEnded ? 'Concluded' : 'Live Standings'}</strong>
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Export & Navigation Actions */}
         <div style={{ display: 'flex', gap: '10px' }}>
           <button
             type="button"
             className="tc-btn"
             onClick={handleExportCsv}
+            disabled={teams.length === 0}
             title="Download CSV report for LMS / Gradebook"
           >
             <IconFileText size={13} />
             <span>Export CSV</span>
           </button>
-          {onReturnToDashboard && (
+          {onReturnToDashboard && !isEnded && (
             <button
               type="button"
               className="tc-btn tc-btn--primary"
               onClick={onReturnToDashboard}
             >
               <IconExit size={13} />
-              <span>Return to Matrix</span>
+              <span>Active Lab</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* First Responder Highlight Banner */}
       {fastestTeam && (
-        <div
-          style={{
-            background: 'var(--tc-glass-bg)',
-            border: '1px solid var(--tc-mint-border)',
-            borderRadius: '12px',
-            padding: '16px 20px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            boxShadow: 'var(--tc-mint-glow)',
-          }}
-        >
+        <div className="tc-debrief-fastest">
           <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
             <IconZap size={24} color="var(--tc-mint)" />
             <div>
-              <span style={{ fontSize: '11px', fontWeight: 800, letterSpacing: '1px', textTransform: 'uppercase', color: 'var(--tc-mint)' }}>
-                First Responder Speed Record
+              <span
+                style={{
+                  fontSize: '11px',
+                  fontWeight: 800,
+                  letterSpacing: '1px',
+                  textTransform: 'uppercase',
+                  color: 'var(--tc-mint)',
+                }}
+              >
+                First Responder
               </span>
-              <h4 style={{ margin: '2px 0 0', fontSize: '15px', color: '#fff' }}>
+              <h4 style={{ margin: '2px 0 0', fontSize: '15px', color: 'var(--tc-navy)' }}>
                 {fastestTeam.label || fastestTeam.department_name || fastestTeam.team_id}
               </h4>
             </div>
           </div>
-          <span style={{ fontSize: '13px', fontFamily: 'var(--tc-font-mono)', fontWeight: 700, color: 'var(--tc-mint)', background: 'var(--tc-mint-tint)', border: '1px solid var(--tc-mint-border)', padding: '4px 10px', borderRadius: '6px' }}>
-            Solved in 04m 12s
+          <span className="tc-status-badge tc-status-badge--resolved">
+            {fastestDuration ? `Solved in ${fastestDuration}` : 'Verified'}
           </span>
         </div>
       )}
 
-      {/* Team Standings Table */}
       <div className="tc-roster-table-container">
         <table className="tc-table">
           <thead>
             <tr>
               <th>Team Sector</th>
-              <th>Outcome State</th>
-              <th>Full Fix Check</th>
-              <th>Diagnostic Clues</th>
-              <th style={{ textAlign: 'right' }}>Solution Actions</th>
+              <th>Outcome</th>
+              <th>Full Fix Checks</th>
+              <th>Diagnostics</th>
+              <th>Solve Time</th>
+              <th style={{ textAlign: 'right' }}>Solution</th>
             </tr>
           </thead>
           <tbody>
-            {teams.map((t) => {
-              const isSolved = t.outcome_state === 'resolved';
-              return (
-                <tr key={t.team_id}>
-                  <td>
-                    <span style={{ fontWeight: 700, color: '#fff' }}>
-                      {t.label || t.department_name || t.team_id}
-                    </span>
-                  </td>
-                  <td>
-                    <span
-                      className={`tc-status-badge ${isSolved ? 'tc-status-badge--resolved' : 'tc-status-badge--progress'}`}
-                    >
-                      {isSolved ? (
-                        <>
-                          <IconCheck size={11} strokeWidth={2.5} />
-                          <span>RESOLVED</span>
-                        </>
-                      ) : (
-                        <span>IN PROGRESS</span>
-                      )}
-                    </span>
-                  </td>
-                  <td>
-                    <span style={{ fontFamily: 'var(--tc-font-mono)', color: isSolved ? 'var(--tc-mint)' : 'var(--tc-amber)' }}>
-                      {t.full_fix_checks_passed} / {t.full_fix_checks_total} Passing
-                    </span>
-                  </td>
-                  <td>
-                    <span style={{ fontFamily: 'var(--tc-font-mono)', color: 'var(--tc-cyan)' }}>
-                      {t.diagnostic_checks_passed} Discovered
-                    </span>
-                  </td>
-                  <td style={{ textAlign: 'right' }}>
-                    <button
-                      type="button"
-                      className="tc-btn tc-btn--hint"
-                      style={{ padding: '3px 8px', fontSize: '11px' }}
-                      onClick={() => revealFix(t.team_id)}
-                      disabled={revealingTeamId === t.team_id || !!t.fix_revealed_at}
-                    >
-                      <IconKey size={11} />
-                      <span>{t.fix_revealed_at ? 'Revealed' : 'Reveal Solution'}</span>
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
+            {teams.length > 0 ? (
+              teams.map((t) => {
+                const isSolved = t.outcome_state === 'resolved';
+                const dur = isSolved
+                  ? formatSolveDuration(startedAt, t.first_pass_at)
+                  : null;
+                return (
+                  <tr key={t.team_id}>
+                    <td>
+                      <span style={{ fontWeight: 700, color: 'var(--tc-navy)' }}>
+                        {t.label || t.department_name || formatDepartmentLabel(t.team_id)}
+                      </span>
+                      <span
+                        style={{
+                          display: 'block',
+                          fontSize: '11px',
+                          color: 'var(--tc-text-muted)',
+                          fontFamily: 'var(--tc-font-mono)',
+                        }}
+                      >
+                        Team #{t.team_id.slice(0, 8)}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        className={`tc-status-badge ${
+                          isSolved ? 'tc-status-badge--resolved' : 'tc-status-badge--progress'
+                        }`}
+                      >
+                        {isSolved ? (
+                          <>
+                            <IconCheck size={11} strokeWidth={2.5} />
+                            <span>RESOLVED</span>
+                          </>
+                        ) : (
+                          <span>{t.outcome_state.replace('_', ' ').toUpperCase()}</span>
+                        )}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        style={{
+                          fontFamily: 'var(--tc-font-mono)',
+                          color: isSolved ? 'var(--tc-mint)' : 'var(--tc-amber)',
+                        }}
+                      >
+                        {t.full_fix_checks_passed} / {t.full_fix_checks_total}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        style={{
+                          fontFamily: 'var(--tc-font-mono)',
+                          color: 'var(--tc-cyan)',
+                        }}
+                      >
+                        {t.diagnostic_checks_passed} / {t.diagnostic_checks_total}
+                      </span>
+                    </td>
+                    <td>
+                      <span style={{ fontFamily: 'var(--tc-font-mono)', color: 'var(--tc-text-secondary)' }}>
+                        {dur || '—'}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="tc-btn tc-btn--hint"
+                        style={{ padding: '4px 10px', fontSize: '11px' }}
+                        onClick={() => revealFix(t.team_id)}
+                        disabled={
+                          !isEnded ||
+                          revealingTeamId === t.team_id ||
+                          !!t.fix_revealed_at
+                        }
+                        title={
+                          !isEnded
+                            ? 'Conclude the lab first to reveal the reference solution'
+                            : 'Reveal reference diff to this team'
+                        }
+                      >
+                        <IconKey size={11} />
+                        <span>
+                          {t.fix_revealed_at
+                            ? 'Revealed'
+                            : revealingTeamId === t.team_id
+                            ? 'Revealing…'
+                            : 'Reveal Fix'}
+                        </span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
+            ) : (
+              <tr>
+                <td
+                  colSpan={6}
+                  style={{ textAlign: 'center', padding: '36px', color: 'var(--tc-text-muted)' }}
+                >
+                  No team records found for this session.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>

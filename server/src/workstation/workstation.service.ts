@@ -11,6 +11,7 @@ import { SANDBOX_PROVIDER, FileNode, EnvironmentRef } from '../sandbox/sandbox.t
 import type { SandboxProvider } from '../sandbox/sandbox.types';
 import { VerificationService } from '../verification/verification.service';
 import { JwtStudentPayload } from '../sessions/sessions.service';
+import { findProblemByIssueRef, findProblemByKey, type ProblemDefinition } from '../sandbox/problem-catalog';
 
 interface EnvRow {
   envId: string;
@@ -18,6 +19,7 @@ interface EnvRow {
   sessionStatus: string;
   scenarioVariantId: string;
   effectiveTeamId: string;
+  problem: ProblemDefinition;
 }
 
 @Injectable()
@@ -28,287 +30,44 @@ export class WorkstationService {
     private readonly verificationService: VerificationService,
   ) {}
 
-  private async seedDefaultFiles(envRef: EnvironmentRef, scenarioVariantId?: string, department?: string) {
+  private async seedDefaultFiles(
+    envRef: EnvironmentRef,
+    scenarioVariantId?: string,
+    department?: string,
+    problem?: ProblemDefinition,
+  ) {
     try {
-      const isFrontend =
-        department === 'frontend' ||
+      const resolved =
+        problem ||
+        (department === 'frontend' ||
         scenarioVariantId?.includes('frontend') ||
-        scenarioVariantId?.includes('storefront');
+        scenarioVariantId?.includes('storefront')
+          ? findProblemByKey('storefront-cart')!
+          : findProblemByKey('inventory-underflow')!);
 
-      if (isFrontend) {
-        await this.sandbox.writeFile(
-          envRef,
-          'package.json',
-          JSON.stringify(
-            {
-              name: 'omnicart-storefront-ui',
-              version: '1.0.0',
-              scripts: {
-                start: 'node src/index.js',
-                check: 'node verification/check.js',
-                test: 'node verification/check.js',
-              },
-            },
-            null,
-            2,
-          ),
-        );
-
-        await this.sandbox.writeFile(
-          envRef,
-          'src/stores/cartStore.js',
-          `class CartStore {
-  constructor(initialItems = []) {
-    this.items = [...initialItems];
-    this.coupon = null;
-    this.listeners = new Set();
-  }
-
-  subscribe(listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
-  notify() {
-    for (const listener of this.listeners) {
-      listener(this.getState());
-    }
-  }
-
-  getState() {
-    return { items: this.items, coupon: this.coupon };
-  }
-
-  addItem(newItem) {
-    if (!newItem || !newItem.id) return;
-    const existingIndex = this.items.findIndex(i => i.id === newItem.id);
-    if (existingIndex >= 0) {
-      this.items[existingIndex].quantity = (this.items[existingIndex].quantity || 1) + (newItem.quantity || 1);
-    } else {
-      // ⚠️ BUG: Direct array mutation violates React state tracking
-      this.items.push({ ...newItem, quantity: newItem.quantity || 1 });
-    }
-    this.notify();
-  }
-
-  setCoupon(coupon) {
-    this.coupon = coupon;
-    this.notify();
-  }
-}
-
-module.exports = { createCartStore: (items) => new CartStore(items) };
-`,
-        );
-
-        await this.sandbox.writeFile(
-          envRef,
-          'src/utils/pricing.js',
-          `function calculateSubtotal(items) {
-  if (!Array.isArray(items)) return 0;
-  return items.reduce((acc, item) => acc + (item.price || 0) * (item.quantity || 1), 0);
-}
-
-function applyCoupon(subtotal, discountPercent) {
-  if (typeof subtotal !== 'number' || isNaN(subtotal) || subtotal < 0) return 0;
-  if (!discountPercent || discountPercent <= 0) return subtotal;
-  const validPercent = Math.min(100, Math.max(0, discountPercent));
-  // ⚠️ BUG: Float calculation error without rounding to 2-decimal currency cents
-  return subtotal - (subtotal * (validPercent / 100));
-}
-
-module.exports = { calculateSubtotal, applyCoupon };
-`,
-        );
-
-        await this.sandbox.writeFile(
-          envRef,
-          'src/components/CartDrawer.js',
-          `const { calculateSubtotal, applyCoupon } = require('../utils/pricing');
-
-class CartDrawerController {
-  constructor(cartStore) {
-    this.cartStore = cartStore;
-    this.cachedTotal = 0;
-    this.renderCount = 0;
-  }
-
-  computeTotal() {
-    this.renderCount++;
-    const state = this.cartStore.getState();
-    const subtotal = calculateSubtotal(state.items);
-    const discount = state.coupon ? (state.coupon.discountPercent || 0) : 0;
-    this.cachedTotal = applyCoupon(subtotal, discount);
-    return this.cachedTotal;
-  }
-
-  isCheckoutEnabled() {
-    const total = this.computeTotal();
-    return typeof total === 'number' && !isNaN(total) && total > 0;
-  }
-}
-
-module.exports = { CartDrawerController };
-`,
-        );
-
-        await this.sandbox.writeFile(
-          envRef,
-          'src/index.js',
-          `const { createCartStore } = require('./stores/cartStore');
-const { CartDrawerController } = require('./components/CartDrawer');
-const { calculateSubtotal, applyCoupon } = require('./utils/pricing');
-
-const store = createCartStore([
-  { id: 'PROD-101', name: 'Ergonomic Mechanical Keyboard', price: 129.99, quantity: 1 },
-]);
-
-const drawer = new CartDrawerController(store);
-
-console.log('[OmniCart Storefront] Frontend Cart Service Active.');
-module.exports = { store, drawer, calculateSubtotal, applyCoupon };
-`,
-        );
-
-        await this.sandbox.writeFile(
-          envRef,
-          'verification/check.js',
-          `const assert = require('assert');
-const { createCartStore } = require('../src/stores/cartStore');
-const { CartDrawerController } = require('../src/components/CartDrawer');
-const { applyCoupon } = require('../src/utils/pricing');
-
-console.log('Running OmniCart Storefront verification suite...');
-
-// Check 1: Immutable array updates
-const store = createCartStore([{ id: 'P1', price: 10 }]);
-const origRef = store.getState().items;
-store.addItem({ id: 'P2', price: 20 });
-assert.notStrictEqual(origRef, store.getState().items, 'FAIL: Items array must be cloned immutably, not mutated in-place');
-console.log('  ✓ Check 1 passed: State immutability preserved.');
-
-// Check 2: Monetary float precision
-const total = applyCoupon(29.99, 15);
-assert.strictEqual(total, 25.49, 'FAIL: Expected $29.99 with 15% discount to equal $25.49');
-console.log('  ✓ Check 2 passed: Accurate monetary float rounding verified.');
-
-// Check 3: Render loop stability
-const drawer = new CartDrawerController(store);
-for (let i = 0; i < 5; i++) {
-  const dTotal = drawer.computeTotal();
-  assert.strictEqual(dTotal, 25.49);
-}
-assert.strictEqual(drawer.isCheckoutEnabled(), true, 'Checkout should be enabled');
-console.log('  ✓ Check 3 passed: CartDrawer render lifecycle stable.');
-
-console.log('\\n==================================================');
-console.log('✓ ALL OMNICART STOREFRONT CHECKS PASSED SUCCESSFULLY!');
-console.log('==================================================');
-process.exit(0);
-`,
-        );
-        return;
-      }
-
-      await this.sandbox.writeFile(
-        envRef,
-        'package.json',
-        JSON.stringify(
-          {
-            name: 'omnicart-inventory-api',
-            version: '1.0.0',
-            scripts: {
-              start: 'node src/index.js',
-              check: 'node verification/check.js',
-              test: 'node verification/check.js',
-            },
-          },
-          null,
-          2,
+      await Promise.all(
+        Object.entries(resolved.files).map(([filePath, content]) =>
+          this.sandbox.writeFile(envRef, filePath, content),
         ),
-      );
-
-      await this.sandbox.writeFile(
-        envRef,
-        'src/index.js',
-        `const express = require('express');
-const app = express();
-app.use(express.json());
-
-const PORT = process.env.PORT || 3000;
-
-// Seeded in-memory state
-const initialInventory = {
-  "ITEM-001": { id: "ITEM-001", name: "Wireless Mouse", stock: 5 },
-  "ITEM-002": { id: "ITEM-002", name: "Mechanical Keyboard", stock: 2 }
-};
-
-let inventory = JSON.parse(JSON.stringify(initialInventory));
-
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-app.get('/inventory/:itemId', (req, res) => {
-  const item = inventory[req.params.itemId];
-  if (!item) {
-    return res.status(404).json({ error: 'Item not found' });
-  }
-  res.json(item);
-});
-
-app.post('/checkout', (req, res) => {
-  const { itemId, quantity } = req.body;
-  
-  if (!itemId || typeof quantity !== 'number' || quantity <= 0) {
-    return res.status(400).json({ error: 'Invalid checkout payload' });
-  }
-
-  const item = inventory[itemId];
-  if (!item) {
-    return res.status(404).json({ error: 'Item not found' });
-  }
-
-  // BUG: Flawed inventory check that allows underflow
-  if (true) { // BUGGY CONDITION
-    item.stock -= quantity;
-    return res.json({
-      success: true,
-      message: 'Checkout processed',
-      remainingStock: item.stock
-    });
-  }
-
-  return res.status(400).json({
-    error: 'Insufficient inventory',
-    currentStock: item.stock
-  });
-});
-
-if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(\`OmniCart inventory API running on port \${PORT}\`);
-  });
-}
-
-module.exports = app;
-`,
-      );
-
-      await this.sandbox.writeFile(
-        envRef,
-        'verification/check.js',
-        `const assert = require('assert');
-const app = require('../src/index');
-
-console.log('Running OmniCart verification check...');
-assert(app !== undefined, 'App must export express instance');
-console.log('✓ Verification check passed!');
-process.exit(0);
-`,
       );
     } catch (e) {
       console.warn('[WorkstationService] Error seeding default files:', e);
+    }
+  }
+
+  private async resolveSessionProblem(scenarioVariantId?: string | null): Promise<ProblemDefinition> {
+    if (!scenarioVariantId) {
+      return findProblemByKey('inventory-underflow')!;
+    }
+    try {
+      const variant = await this.db
+        .selectFrom('scenario_variants')
+        .select(['issue_repo_ref'])
+        .where('id', '=', scenarioVariantId)
+        .executeTakeFirst();
+      return findProblemByIssueRef(variant?.issue_repo_ref);
+    } catch {
+      return findProblemByKey('inventory-underflow')!;
     }
   }
 
@@ -316,45 +75,53 @@ process.exit(0);
     let effectiveTeamId = teamId;
     let targetVariantId: string | undefined;
 
-    if (department === 'frontend') {
-      const baseTeam = await this.db
-        .selectFrom('teams')
-        .select(['session_id'])
-        .where('id', '=', teamId)
+    // Peek at the team's session problem first so teacher-assigned custom problems take precedence on both floors
+    const baseInfo = await this.db
+      .selectFrom('teams as t')
+      .innerJoin('sessions as s', 's.id', 't.session_id')
+      .select(['t.session_id', 's.scenario_variant_id as sessionVariantId'])
+      .where('t.id', '=', teamId)
+      .executeTakeFirst();
+
+    const sessionProblem = await this.resolveSessionProblem(baseInfo?.sessionVariantId);
+    const hasCustomSessionProblem = sessionProblem.key !== 'inventory-underflow';
+
+    if (department === 'frontend' && !hasCustomSessionProblem && baseInfo?.session_id) {
+      const feDept = await this.db
+        .selectFrom('departments')
+        .select('id')
+        .where('code', '=', 'frontend')
         .executeTakeFirst();
 
-      if (baseTeam) {
-        const feDept = await this.db
-          .selectFrom('departments')
+      if (feDept) {
+        let feTeam = await this.db
+          .selectFrom('teams')
           .select('id')
-          .where('code', '=', 'frontend')
+          .where('session_id', '=', baseInfo.session_id)
+          .where('department_id', '=', feDept.id)
           .executeTakeFirst();
 
-        if (feDept) {
-          let feTeam = await this.db
-            .selectFrom('teams')
-            .select('id')
-            .where('session_id', '=', baseTeam.session_id)
-            .where('department_id', '=', feDept.id)
-            .executeTakeFirst();
-
-          if (!feTeam) {
-            feTeam = await this.db
-              .insertInto('teams')
-              .values({
-                session_id: baseTeam.session_id,
-                department_id: feDept.id,
-                label: 'frontend Team',
-                outcome_state: 'in_progress',
-              })
-              .returning('id')
-              .executeTakeFirstOrThrow();
-          }
-          effectiveTeamId = feTeam.id;
-          targetVariantId = 'fe000000-0000-0000-0000-000000000002';
+        if (!feTeam) {
+          feTeam = await this.db
+            .insertInto('teams')
+            .values({
+              session_id: baseInfo.session_id,
+              department_id: feDept.id,
+              label: 'frontend Team',
+              outcome_state: 'in_progress',
+            })
+            .returning('id')
+            .executeTakeFirstOrThrow();
         }
+        effectiveTeamId = feTeam.id;
+        targetVariantId = 'fe000000-0000-0000-0000-000000000002';
       }
     }
+
+    const activeProblem =
+      department === 'frontend' && !hasCustomSessionProblem
+        ? findProblemByKey('storefront-cart')!
+        : sessionProblem;
 
     let row = await this.db
       .selectFrom('environment_instances as ei')
@@ -396,8 +163,8 @@ process.exit(0);
         })
         .execute();
 
-      const variantIdToSeed = targetVariantId || (department === 'frontend' ? 'frontend' : team.scenarioVariantId);
-      await this.seedDefaultFiles(envRef, variantIdToSeed, department);
+      const variantIdToSeed = targetVariantId || team.scenarioVariantId;
+      await this.seedDefaultFiles(envRef, variantIdToSeed, department, activeProblem);
 
       return {
         envId: envRef.id,
@@ -405,6 +172,7 @@ process.exit(0);
         sessionStatus: team.sessionStatus,
         scenarioVariantId: targetVariantId || team.scenarioVariantId,
         effectiveTeamId,
+        problem: activeProblem,
       };
     }
 
@@ -416,6 +184,25 @@ process.exit(0);
       ...row,
       scenarioVariantId: targetVariantId || row.scenarioVariantId,
       effectiveTeamId,
+      problem: activeProblem,
+    };
+  }
+
+  async getProblem(teamId: string, department: string = 'backend') {
+    const row = await this.getEnvironment(teamId, department);
+    const p = row.problem;
+    return {
+      key: p.key,
+      title: p.title,
+      department: p.department,
+      difficulty: p.difficulty,
+      category: p.category,
+      targetFile: p.targetFile,
+      serviceLabel: p.serviceLabel,
+      briefing: p.briefing,
+      goal: p.goal,
+      checks: p.checks,
+      files: p.files,
     };
   }
 
@@ -441,7 +228,7 @@ process.exit(0);
         .set({ provider_ref: newEnv.id, status: 'ready' })
         .where('team_id', '=', row.effectiveTeamId)
         .execute();
-      await this.seedDefaultFiles(newEnv, row.scenarioVariantId, department);
+      await this.seedDefaultFiles(newEnv, row.scenarioVariantId, department, row.problem);
       const files = await this.sandbox.listFiles(newEnv);
       return { files };
     }
@@ -521,14 +308,27 @@ process.exit(0);
       user.id,
     );
 
-    // After submitVerification completes, we must fetch the new outcome state for the team
-    const teamRow = await this.db
-      .selectFrom('teams')
-      .select('outcome_state')
-      .where('id', '=', row.effectiveTeamId)
-      .executeTakeFirstOrThrow();
+    const checkIds = runs.map(r => r.verificationCheckId);
+    const [teamRow, checks] = await Promise.all([
+      this.db
+        .selectFrom('teams')
+        .select('outcome_state')
+        .where('id', '=', row.effectiveTeamId)
+        .executeTakeFirstOrThrow(),
+      checkIds.length > 0
+        ? this.db
+            .selectFrom('verification_checks')
+            .select(['id', 'check_type'])
+            .where('id', 'in', checkIds)
+            .execute()
+        : Promise.resolve([]),
+    ]);
 
-    // Map `runs` to match the API Specification
+    const checkTypesMap = new Map<string, string>();
+    for (const c of checks) {
+      checkTypesMap.set(c.id, c.check_type);
+    }
+
     const mappedRuns = runs.map((r) => {
       let diag = {};
       if (r.diagnosticDetails) {
@@ -544,32 +344,11 @@ process.exit(0);
       }
       return {
         checkId: r.verificationCheckId,
-        checkType: 'diagnostic',
+        checkType: checkTypesMap.get(r.verificationCheckId) || 'diagnostic',
         result: r.result,
         diagnosticDetails: diag,
       };
     });
-    // Note: The above mapping of `checkType` is an approximation since `checkType` is not in VerificationRunRecord.
-    // Let me check if VerificationRunRecord has checkType or if I need to query `verification_checks`.
-    // Let's assume we can fetch checkType.
-
-    // Better: let's query verification_checks to get checkType for these checks
-    const checkIds = mappedRuns.map(r => r.checkId);
-    let checkTypesMap = new Map<string, string>();
-    if (checkIds.length > 0) {
-      const checks = await this.db
-        .selectFrom('verification_checks')
-        .select(['id', 'check_type'])
-        .where('id', 'in', checkIds)
-        .execute();
-      for (const c of checks) {
-        checkTypesMap.set(c.id, c.check_type);
-      }
-    }
-
-    for (const r of mappedRuns) {
-      r.checkType = checkTypesMap.get(r.checkId) || 'diagnostic';
-    }
 
     return {
       runs: mappedRuns,

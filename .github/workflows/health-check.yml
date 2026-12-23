@@ -1,0 +1,15 @@
+name: Keep SimOffice Warm
+
+on:
+  schedule:
+    # Ping every 5 minutes to prevent Neon Free Postgres auto-suspend & serverless cold starts
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health
+        run: |
+          curl -fsS --max-time 20 https://simoffice.vercel.app/api/health

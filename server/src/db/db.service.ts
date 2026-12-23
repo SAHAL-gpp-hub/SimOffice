@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Kysely, PostgresDialect } from 'kysely';
 import { Pool } from 'pg';
-import type { DB } from 'kysely-codegen';
+import type { DB } from './types';
 
 @Injectable()
 export class DbService
@@ -15,6 +15,9 @@ export class DbService
           connectionString:
             process.env.DATABASE_URL ||
             'postgres://postgres:postgres@localhost:5433/simoffice',
+          max: 5,
+          idleTimeoutMillis: 20000,
+          connectionTimeoutMillis: 10000,
         }),
       }),
     });

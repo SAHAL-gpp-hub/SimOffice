@@ -29,6 +29,11 @@ function extractDepartment(req: any): string {
 export class WorkstationController {
   constructor(private readonly workstationService: WorkstationService) {}
 
+  @Get('problem')
+  async getProblem(@Param('teamId') teamId: string, @Req() req: any) {
+    return this.workstationService.getProblem(teamId, extractDepartment(req));
+  }
+
   @Get('files')
   async listFiles(@Param('teamId') teamId: string, @Req() req: any) {
     const dept = extractDepartment(req);
@@ -36,7 +41,7 @@ export class WorkstationController {
     return this.workstationService.listFiles(teamId, dept);
   }
 
-  @Get('files/*')
+  @Get('files/{*path}')
   async readFile(
     @Param('teamId') teamId: string,
     @Req() req: any,
@@ -45,7 +50,7 @@ export class WorkstationController {
     return this.workstationService.readFile(teamId, rawPath, extractDepartment(req));
   }
 
-  @Put('files/*')
+  @Put('files/{*path}')
   async writeFile(
     @Param('teamId') teamId: string,
     @Body('content') content: string,

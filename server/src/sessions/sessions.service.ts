@@ -12,8 +12,17 @@ import type { SandboxProvider } from '../sandbox/sandbox.types';
 import { SANDBOX_PROVIDER } from '../sandbox/sandbox.types';
 import { matchMaker } from 'colyseus';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { sql } from 'kysely';
+
+interface VerifiedPasscodeEntry {
+  passcodeHash: string;
+  hmac: string;
+}
+
+const PASSCODE_CACHE_MAX = 2048;
+const BCRYPT_CONCURRENCY = 4;
 
 export interface JwtStudentPayload {
   sub: string;
@@ -28,11 +37,27 @@ export interface JwtStudentPayload {
 export class SessionsService {
   private readonly logger = new Logger(SessionsService.name);
   private readonly jwtSecret = process.env.JWT_SECRET || 'dev-secret';
+  private readonly verifiedPasscodes = new Map<string, VerifiedPasscodeEntry>();
 
   constructor(
     private readonly db: DbService,
     @Inject(SANDBOX_PROVIDER) private readonly sandbox: SandboxProvider,
   ) {}
+
+  private hmacPasscode(passcode: string): string {
+    return crypto
+      .createHmac('sha256', this.jwtSecret)
+      .update(passcode)
+      .digest('hex');
+  }
+
+  private rememberVerifiedPasscode(entryId: string, passcodeHash: string, passcodeHmac: string) {
+    if (this.verifiedPasscodes.size >= PASSCODE_CACHE_MAX) {
+      const oldestKey = this.verifiedPasscodes.keys().next().value;
+      if (oldestKey !== undefined) this.verifiedPasscodes.delete(oldestKey);
+    }
+    this.verifiedPasscodes.set(entryId, { passcodeHash, hmac: passcodeHmac });
+  }
 
   // Helper for checking ownership
   private async checkTeacherOwnership(sessionIdOrCode: string, teacherId: string) {
@@ -684,21 +709,57 @@ process.exit(0);
     let returnedPasscode = rosterPasscode;
 
     if (rosterPasscode) {
-      // Returning student
+      // Returning student: check cryptographic verification cache first (backed by current DB hash),
+      // then prioritize matching displayName, then check remaining entries in parallel batches.
       const allRosterEntries = await this.db
         .selectFrom('roster_entries')
-        .select(['id', 'roster_passcode_hash', 'appearance'])
+        .select(['id', 'roster_passcode_hash', 'appearance', 'display_name'])
         .where('class_id', '=', classSession.class_id)
         .execute();
 
+      const incomingHmac = this.hmacPasscode(rosterPasscode);
       for (const entry of allRosterEntries) {
-        const isValid = await bcrypt.compare(
-          rosterPasscode,
-          entry.roster_passcode_hash,
-        );
-        if (isValid) {
+        const cached = this.verifiedPasscodes.get(entry.id);
+        if (
+          cached &&
+          cached.passcodeHash === entry.roster_passcode_hash &&
+          cached.hmac === incomingHmac
+        ) {
           rosterEntry = entry;
           break;
+        }
+      }
+
+      if (!rosterEntry) {
+        const normalizedName = displayName.trim().toLowerCase();
+        const prioritized =
+          allRosterEntries.length > 1
+            ? [...allRosterEntries].sort((a, b) => {
+                const aMatch = (a.display_name || '').trim().toLowerCase() === normalizedName ? 0 : 1;
+                const bMatch = (b.display_name || '').trim().toLowerCase() === normalizedName ? 0 : 1;
+                return aMatch - bMatch;
+              })
+            : allRosterEntries;
+
+        // Check top matching display_name entries first before batching the rest
+        let idx = 0;
+        while (idx < prioritized.length && !rosterEntry) {
+          const isNameMatch =
+            (prioritized[idx].display_name || '').trim().toLowerCase() === normalizedName;
+          const batchSize = isNameMatch ? 1 : BCRYPT_CONCURRENCY;
+          const batch = prioritized.slice(idx, idx + batchSize);
+          idx += batchSize;
+
+          const results = await Promise.all(
+            batch.map(async (entry) =>
+              (await bcrypt.compare(rosterPasscode, entry.roster_passcode_hash)) ? entry : null,
+            ),
+          );
+          const hit = results.find((r) => r !== null);
+          if (hit) {
+            rosterEntry = hit;
+            this.rememberVerifiedPasscode(hit.id, hit.roster_passcode_hash, incomingHmac);
+          }
         }
       }
 
@@ -750,6 +811,12 @@ process.exit(0);
         })
         .returning(['id', 'appearance'])
         .executeTakeFirstOrThrow();
+
+      this.rememberVerifiedPasscode(
+        rosterEntry.id,
+        passcodeHash,
+        this.hmacPasscode(returnedPasscode),
+      );
     }
 
     // Look up or assign team membership

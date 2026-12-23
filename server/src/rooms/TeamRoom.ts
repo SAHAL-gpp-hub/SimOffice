@@ -3,9 +3,13 @@ import { TeamRoomState, PlayerState, ChatMessage } from './schema/TeamRoomState'
 import * as jwt from 'jsonwebtoken';
 import { ContributionEventWriter } from '../contribution-tracking/contribution-event-writer.service';
 
-const CHAT_LOG_MAX     = 200;
-const PROXIMITY_RADIUS = 8;
-const MSG_MAX_LEN      = 500;
+const CHAT_LOG_MAX        = 200;
+const PROXIMITY_RADIUS    = 8;
+const PROXIMITY_RADIUS_SQ = PROXIMITY_RADIUS * PROXIMITY_RADIUS;
+const MSG_MAX_LEN         = 500;
+const VALID_ANIM_STATES   = new Set(['idle', 'walk', 'run', 'jump', 'jumpUp', 'fall', 'land', 'sitDown', 'sit', 'standUp']);
+const WORLD_BOUNDS = { minX: -14.8, maxX: 32.3, minY: 0.4, maxY: 18.8, minZ: -10.5, maxZ: 10.5 };
+const MAX_STEP_DELTA = 16.0; // Allows elevator vertical transition / desk snap while rejecting extreme teleports
 
 export class TeamRoom extends Room<TeamRoomState> {
   maxClients = 50;
@@ -15,9 +19,7 @@ export class TeamRoom extends Room<TeamRoomState> {
   private events!: ContributionEventWriter;
 
   async onAuth(client: Client, options: any, request: any) {
-    console.log(`[TeamRoom] onAuth called for client with options:`, options);
     if (!options.token) {
-      console.log(`[TeamRoom] onAuth failed: Missing token`);
       throw new ServerError(401, 'Missing token');
     }
 
@@ -27,16 +29,12 @@ export class TeamRoom extends Room<TeamRoomState> {
         process.env.JWT_SECRET || 'dev-secret',
       ) as any;
       if (payload.role !== 'student' && payload.role !== 'user') {
-        console.log(`[TeamRoom] onAuth failed: Invalid role`, payload.role);
         throw new ServerError(403, 'Not a student');
       }
 
       if (payload.teamId !== options.teamId) {
-        console.log(`[TeamRoom] onAuth failed: Team mismatch. payload: ${payload.teamId}, options: ${options.teamId}`);
         throw new ServerError(403, 'Team mismatch');
       }
-
-      console.log(`[TeamRoom] onAuth success for payload:`, payload);
 
       if (!this.classSessionId) {
         this.classSessionId = payload.sessionId;
@@ -52,7 +50,6 @@ export class TeamRoom extends Room<TeamRoomState> {
   }
 
   onCreate(options: any) {
-    console.log(`[TeamRoom] onCreate with options:`, options);
     this.teamId = options.teamId;
     this.events = options.events;
     
@@ -60,15 +57,27 @@ export class TeamRoom extends Room<TeamRoomState> {
     this.setMetadata({ teamId: this.teamId, sessionId: options.sessionId });
 
     this.onMessage('move', (client, data) => {
-      // NOTE: Client-authoritative movement with zero validation is an
-      // accepted gap (deferred anti-cheat work) for M0.3c.
       const player = this.state.players.get(client.sessionId);
-      if (player) {
-        if (typeof data.x === 'number') player.x = data.x;
-        if (typeof data.y === 'number') player.y = data.y;
-        if (typeof data.z === 'number') player.z = data.z;
-        if (typeof data.rotationY === 'number') player.rotationY = data.rotationY;
-        if (typeof data.animState === 'string') player.animState = data.animState;
+      if (!player || !data || typeof data !== 'object') return;
+
+      const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+      if (typeof data.x === 'number' && Number.isFinite(data.x)) {
+        const nextX = clamp(data.x, WORLD_BOUNDS.minX, WORLD_BOUNDS.maxX);
+        if (Math.abs(nextX - player.x) <= MAX_STEP_DELTA) player.x = nextX;
+      }
+      if (typeof data.y === 'number' && Number.isFinite(data.y)) {
+        const nextY = clamp(data.y, WORLD_BOUNDS.minY, WORLD_BOUNDS.maxY);
+        if (Math.abs(nextY - player.y) <= MAX_STEP_DELTA) player.y = nextY;
+      }
+      if (typeof data.z === 'number' && Number.isFinite(data.z)) {
+        const nextZ = clamp(data.z, WORLD_BOUNDS.minZ, WORLD_BOUNDS.maxZ);
+        if (Math.abs(nextZ - player.z) <= MAX_STEP_DELTA) player.z = nextZ;
+      }
+      if (typeof data.rotationY === 'number' && Number.isFinite(data.rotationY)) {
+        player.rotationY = data.rotationY;
+      }
+      if (typeof data.animState === 'string' && VALID_ANIM_STATES.has(data.animState)) {
+        player.animState = data.animState;
       }
     });
 
@@ -108,29 +117,34 @@ export class TeamRoom extends Room<TeamRoomState> {
         this.broadcast('chatPosted', { rosterEntryId, senderName, channel, message, timestamp });
       } else {
         const px = player.x, pz = player.z;
-        this.clients.forEach((c) => {
+        const outgoing = { rosterEntryId, senderName, channel, message, timestamp };
+        for (let i = 0; i < this.clients.length; i++) {
+          const c = this.clients[i];
           const p2 = this.state.players.get(c.sessionId);
-          if (!p2) return;
-          const dist = Math.sqrt((p2.x - px) ** 2 + (p2.z - pz) ** 2);
-          if (dist <= PROXIMITY_RADIUS) {
-            c.send('chatPosted', { rosterEntryId, senderName, channel, message, timestamp });
+          if (!p2) continue;
+          const dx = p2.x - px;
+          const dz = p2.z - pz;
+          if (dx * dx + dz * dz <= PROXIMITY_RADIUS_SQ) {
+            c.send('chatPosted', outgoing);
           }
-        });
+        }
       }
     });
   }
 
   onJoin(client: Client, options: any, auth: any) {
-    console.log(`[TeamRoom] onJoin - client: ${client.sessionId}, teamId: ${options.teamId}`);
     const player = new PlayerState();
     
     player.rosterEntryId = auth.sub;
     player.displayName   = auth.displayName ?? auth.sub.slice(0, 6);
     
-    // Start at player spawn position (matching sceneBuilder.ts SPAWN_POSITION x=24, z=0)
-    player.x = 24 + (Math.random() - 0.5) * 2;
+    // Spread players around SPAWN_POSITION (x=24, z=0) so avatars don't stack directly on top of each other
+    const slot = this.state.players.size;
+    const angle = (slot * 2.39996) % (Math.PI * 2); // golden-angle fan
+    const spread = slot === 0 ? 0 : 1.15 + Math.min(2.0, Math.floor(slot / 6) * 0.8);
+    player.x = 24 + Math.cos(angle) * spread * 0.6;
     player.y = 1.1;
-    player.z = (Math.random() - 0.5) * 2;
+    player.z = Math.sin(angle) * spread;
     player.colorScheme = options.colorScheme || '';
     player.connected = true;
     this.state.players.set(client.sessionId, player);

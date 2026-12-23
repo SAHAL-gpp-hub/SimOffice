@@ -35,7 +35,7 @@ export function buildCitySkyline(scene: Scene, options: SkylineOptions = {}): {
   mesh: Mesh;
   dispose: () => void;
 } {
-  const imagePath = options.imagePath ?? '/assets/office/skyline_360.jpg';
+  const imagePath = options.imagePath ?? '/assets/office/skyline_360.webp';
 
   // Ensure no fog washes out the crisp night view
   scene.fogMode = Scene.FOGMODE_NONE;

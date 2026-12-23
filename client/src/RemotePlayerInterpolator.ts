@@ -111,35 +111,36 @@ export class RemotePlayerInterpolator {
   }
 
   private createNameTag(parent: Mesh, name: string, colorHex?: string): Mesh {
-    const plane = MeshBuilder.CreatePlane(`nametag_${parent.name}`, { width: 1.8, height: 0.45 }, this.scene);
+    const plane = MeshBuilder.CreatePlane(`nametag_${parent.name}`, { width: 0.92, height: 0.23 }, this.scene);
     plane.parent = parent;
-    plane.position = new Vector3(0, 2.2, 0);
+    plane.position = new Vector3(0, 2.04, 0);
     plane.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    plane.isPickable = false;
 
     const texture = new DynamicTexture(`nametagTex_${parent.name}`, { width: 256, height: 64 }, this.scene, false);
     const ctx = texture.getContext() as unknown as CanvasRenderingContext2D;
 
-    // Background pill
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    // Compact dark glass pill
+    ctx.fillStyle = 'rgba(10, 16, 28, 0.78)';
     ctx.beginPath();
     if (typeof ctx.roundRect === 'function') {
-      ctx.roundRect(10, 8, 236, 48, 16);
+      ctx.roundRect(14, 10, 228, 44, 22);
     } else {
-      ctx.rect(10, 8, 236, 48);
+      ctx.rect(14, 10, 228, 44);
     }
     ctx.fill();
 
-    // Border with player color
+    // Crisp subtle accent border
     ctx.strokeStyle = colorHex || '#38bdf8';
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    // Text
-    ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillStyle = '#ffffff';
+    // Clean label text
+    ctx.font = '600 22px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = '#f8fafc';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(name.slice(0, 16), 128, 32);
+    ctx.fillText(name.slice(0, 16), 128, 33);
     texture.update();
 
     const mat = new StandardMaterial(`nametagMat_${parent.name}`, this.scene);
@@ -162,24 +163,24 @@ export class RemotePlayerInterpolator {
       const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
       ctx.clearRect(0, 0, 256, 64);
 
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.fillStyle = 'rgba(10, 16, 28, 0.78)';
       ctx.beginPath();
       if (typeof ctx.roundRect === 'function') {
-        ctx.roundRect(10, 8, 236, 48, 16);
+        ctx.roundRect(14, 10, 228, 44, 22);
       } else {
-        ctx.rect(10, 8, 236, 48);
+        ctx.rect(14, 10, 228, 44);
       }
       ctx.fill();
 
       ctx.strokeStyle = colorHex || '#38bdf8';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2.5;
       ctx.stroke();
 
-      ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillStyle = '#ffffff';
+      ctx.font = '600 22px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillStyle = '#f8fafc';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(name.slice(0, 16), 128, 32);
+      ctx.fillText(name.slice(0, 16), 128, 33);
       tex.update();
     }
   }

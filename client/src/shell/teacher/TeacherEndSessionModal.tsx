@@ -86,12 +86,12 @@ export function TeacherEndSessionModal({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <p style={{ fontSize: '13.5px', color: '#e2e8f0', margin: 0, lineHeight: 1.5 }}>
+        <p style={{ fontSize: '13.5px', color: 'var(--tc-text-secondary)', margin: 0, lineHeight: 1.5 }}>
           You are concluding the active simulation session. All student workstations will immediately freeze, sandboxes will begin automated teardown, and all participants will transition to the Classroom Debrief Screen.
         </p>
 
         {/* Current Standing Summary */}
-        <div style={{ background: 'var(--tc-glass-surface-inset)', border: '1px solid var(--tc-border)', borderRadius: '10px', padding: '14px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+        <div style={{ background: 'var(--tc-surface-muted)', border: '1px solid var(--tc-border)', borderRadius: '10px', padding: '14px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <div style={{ width: '36px', height: '36px', borderRadius: '8px', background: 'var(--tc-mint-tint)', border: '1px solid var(--tc-mint-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <IconAward size={20} color="var(--tc-mint)" />
@@ -117,18 +117,18 @@ export function TeacherEndSessionModal({
         </div>
 
         {/* Mandated Non-Punitive Notice */}
-        <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid var(--tc-cyan-border)', borderRadius: '8px', padding: '12px 14px', display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
-          <IconAlertCircle size={18} color="var(--tc-cyan)" style={{ flexShrink: 0, marginTop: '2px' }} />
-          <div style={{ fontSize: '12.5px', color: '#cbd5e1', lineHeight: 1.45 }}>
-            <strong style={{ color: 'var(--tc-cyan)' }}>Non-Punitive Assessment Policy:</strong> Any team still in-progress will receive an encouraging, non-punitive <em>"unresolved"</em> outcome. Partial credit and learning milestones are preserved.
+        <div style={{ background: 'var(--tc-navy-tint)', border: '1px solid var(--tc-navy-border)', borderRadius: '8px', padding: '12px 14px', display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+          <IconAlertCircle size={18} color="var(--tc-navy-light)" style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div style={{ fontSize: '12.5px', color: 'var(--tc-text-secondary)', lineHeight: 1.45 }}>
+            <strong style={{ color: 'var(--tc-navy)' }}>Non-Punitive Assessment Policy:</strong> Any team still in-progress will receive an encouraging, non-punitive <em>"unresolved"</em> outcome. Partial credit and learning milestones are preserved.
           </div>
         </div>
 
         {/* Ending State Waiting Indicator */}
         {isEnding && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', background: 'rgba(0, 0, 0, 0.4)', padding: '12px 16px', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
-            <span className="tc-pulse-beacon" style={{ background: 'var(--tc-rose)', boxShadow: 'var(--tc-rose-glow)' }} />
-            <span style={{ fontSize: '13px', color: '#fca5a5', fontWeight: 600 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', background: 'var(--tc-rose-tint)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--tc-rose-border)' }}>
+            <span className="tc-pulse-beacon" style={{ background: 'var(--tc-rose)' }} />
+            <span style={{ fontSize: '13px', color: 'var(--tc-rose)', fontWeight: 600 }}>
               Initiating safe sandbox teardown & compiling debrief analytics…
             </span>
           </div>

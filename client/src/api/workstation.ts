@@ -97,6 +97,37 @@ export interface SubmitVerificationResponse {
   outcomeState: 'in_progress' | 'resolved' | 'unresolved';
 }
 
+export interface ProblemInfo {
+  key: string;
+  title: string;
+  department: 'backend' | 'frontend';
+  difficulty: 'beginner' | 'intermediate' | 'advanced';
+  category: 'logic_bug' | 'security_vulnerability' | 'misconfiguration';
+  targetFile: string;
+  serviceLabel: string;
+  briefing: string;
+  goal: string;
+  checks: { checkType: 'diagnostic' | 'full_fix'; checkKey: string; description: string }[];
+  files?: Record<string, string>;
+}
+
+export async function fetchWorkstationProblem(
+  teamId: string,
+  token: string,
+  department: Department = 'backend',
+): Promise<ProblemInfo | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/teams/${teamId}/workstation/problem?department=${department}`,
+      { headers: authHeaders(token, department) },
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as ProblemInfo;
+  } catch {
+    return null;
+  }
+}
+
 // ── In-Memory Resilient Fallback Workspaces ───────────────────────────────────
 
 // Floor 1: Backend Incident Workspace
